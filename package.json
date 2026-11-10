@@ -1,0 +1,32 @@
+{
+  "name": "session-web",
+  "version": "0.1.0",
+  "description": "Privacy-focused web client for the Session messenger protocol",
+  "scripts": {
+    "proto": "pbjs --target static-module --wrap es6 --no-verify --no-convert --no-delimited --no-typeurl --force-number --out src/core/proto/compiled.js protos/SessionProtos.proto protos/WebSocketResources.proto && pbts --out src/core/proto/compiled.d.ts src/core/proto/compiled.js",
+    "build": "vite build",
+    "dev": "vite",
+    "start": "node server/relay.mjs",
+    "typecheck": "tsc --noEmit -p .",
+    "test": "node --import tsx --test test/unit/*.test.ts",
+    "test:network": "node --import tsx --test test/network/*.test.ts",
+    "e2e": "playwright test"
+  },
+  "license": "GPL-3.0",
+  "type": "module",
+  "dependencies": {
+    "fzstd": "^0.1.1",
+    "libsodium-wrappers-sumo": "^0.8.4",
+    "preact": "^10.29.8",
+    "protobufjs": "^8.8.1"
+  },
+  "devDependencies": {
+    "@types/libsodium-wrappers-sumo": "^0.7.8",
+    "@types/node": "^24.19.2",
+    "protobufjs-cli": "^2.7.1",
+    "tsx": "^4.23.15",
+    "typescript": "^5.9.3",
+    "vite": "^8.3.7"
+  },
+  "private": true
+}
