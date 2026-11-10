@@ -30,9 +30,11 @@ import {
   uploadToFileServer,
 } from '../core/net/fileServer';
 import { Network, type NetLog, type NetState } from '../core/net/network';
-import { NS, TTL, deleteHashesRequest, maxSizeMap, retrieveRequest, storeRequest, type RetrievedMessage } from '../core/net/swarmApi';
+import { NS, TTL, deleteHashesRequest, expireRequest, maxSizeMap, retrieveRequest, storeRequest, type RetrievedMessage } from '../core/net/swarmApi';
 import type { Snode, Transport } from '../core/net/types';
 import * as M from './messages';
+import { GroupManager, type GroupState } from './groups';
+import { isGroupId, readUserGroups } from '../core/groups';
 import {
   DEFAULT_SETTINGS,
   type AccountRecord,
@@ -85,6 +87,7 @@ function expirationFromContent(c: SessionProtos.Content): { mode: ExpirationMode
 export class SessionClient {
   readonly id: Identity;
   readonly net: Network;
+  readonly groups: GroupManager;
   account: AccountRecord;
   settings: Settings = { ...DEFAULT_SETTINGS };
   convos = new Map<string, Conversation>();
@@ -122,6 +125,7 @@ export class SessionClient {
     this.id = identityFromSeed(account.seed);
     this.net = new Network(transport, hooks.log);
     this.net.onChange = () => this.markDirty('net');
+    this.groups = new GroupManager(this);
   }
 
   // ===================================================================== lifecycle
@@ -170,6 +174,7 @@ export class SessionClient {
     this.seen = new Map(this.poll.seen.filter(([, exp]) => exp > now));
     this.configs = (await this.vault.getJSON<ConfigState>('configs')) ?? { applied: {}, raw: {}, contacts: {} };
     this.configs.contacts ??= {};
+    this.groups.load(await this.vault.getJSON<Array<GroupState>>('groups'));
     this.restoring = !!this.account.restoring;
     this.ensureNoteToSelf();
     // anything left in "sending" state from a previous run failed
@@ -202,7 +207,8 @@ export class SessionClient {
     return () => this.listeners.delete(fn);
   }
 
-  private emit() {
+  /** @internal */
+  emit() {
     this.version++;
     for (const l of this.listeners) {
       try {
@@ -213,13 +219,15 @@ export class SessionClient {
     }
   }
 
-  private log(level: 'debug' | 'info' | 'warn' | 'error', msg: string) {
+  /** @internal */
+  log(level: 'debug' | 'info' | 'warn' | 'error', msg: string) {
     this.hooks.log?.(level, msg);
   }
 
   // ===================================================================== persistence
 
-  private markDirty(key: string) {
+  /** @internal */
+  markDirty(key: string) {
     this.dirty.add(key);
     if (!this.flushTimer) this.flushTimer = setTimeout(() => void this.flush(), 400);
   }
@@ -258,12 +266,14 @@ export class SessionClient {
     await this.flushing;
   }
 
-  private touchConvo(c: Conversation) {
+  /** @internal */
+  touchConvo(c: Conversation) {
     this.convos.set(c.id, c);
     this.markDirty('convos');
   }
 
-  private touchMessages(convoId: string) {
+  /** @internal */
+  touchMessages(convoId: string) {
     this.markDirty(`msgs:${convoId}`);
   }
 
@@ -285,7 +295,7 @@ export class SessionClient {
 
   requestList(): Array<Conversation> {
     return [...this.convos.values()]
-      .filter(c => !c.hidden && !c.approved && !c.blocked && (this.messages.get(c.id)?.length ?? 0) > 0)
+      .filter(c => !c.hidden && !c.approved && !c.blocked && ((this.messages.get(c.id)?.length ?? 0) > 0 || (isGroupId(c.id) && !!this.groups.get(c.id))))
       .sort((a, b) => b.lastActivity - a.lastActivity);
   }
 
@@ -296,6 +306,7 @@ export class SessionClient {
   displayName(convoId: string): string {
     if (convoId === this.sessionId) return 'Note to Self';
     const c = this.convos.get(convoId);
+    if (isGroupId(convoId)) return c?.name || this.groups.get(convoId)?.name || 'Group';
     return c?.nickname || c?.name || `${convoId.slice(0, 4)}…${convoId.slice(-4)}`;
   }
 
@@ -317,7 +328,8 @@ export class SessionClient {
     return undefined;
   }
 
-  private findMessage(convoId: string, author: string, sentAt: number): Message | undefined {
+  /** @internal */
+  findMessage(convoId: string, author: string, sentAt: number): Message | undefined {
     return this.messages.get(convoId)?.find(m => m.author === author && m.sentAt === sentAt);
   }
 
@@ -331,7 +343,7 @@ export class SessionClient {
     const g = this.configs.pendingGroups ?? 0;
     const o = this.configs.pendingCommunities ?? 0;
     if (!g && !o) return null;
-    return `${g ? `${g} group${g > 1 ? 's' : ''}` : ''}${g && o ? ' and ' : ''}${o ? `${o} communit${o > 1 ? 'ies' : 'y'}` : ''} from your account are not shown: groups and communities are not supported by this web client yet.`;
+    return `${g ? `${g} group${g > 1 ? 's' : ''}` : ''}${g && o ? ' and ' : ''}${o ? `${o} communit${o > 1 ? 'ies' : 'y'}` : ''} from your account ${g + o > 1 ? 'are' : 'is'} not shown: communities are not supported by this web client yet.`;
   }
 
   private newConvo(id: string): Conversation {
@@ -353,7 +365,8 @@ export class SessionClient {
     };
   }
 
-  private getOrCreateConvo(id: string): Conversation {
+  /** @internal */
+  getOrCreateConvo(id: string): Conversation {
     let c = this.convos.get(id);
     if (!c) {
       c = this.newConvo(id);
@@ -371,7 +384,8 @@ export class SessionClient {
     c.name = 'Note to Self';
   }
 
-  private insertMessage(m: Message) {
+  /** @internal */
+  insertMessage(m: Message) {
     const list = this.messages.get(m.convoId) ?? [];
     let i = list.length;
     while (i > 0 && list[i - 1].sentAt > m.sentAt) i--;
@@ -429,7 +443,8 @@ export class SessionClient {
     this.markDirty('account');
   }
 
-  private outgoingProfile(): M.OutgoingProfile | null {
+  /** @internal */
+  outgoingProfile(): M.OutgoingProfile | null {
     const a = this.account;
     if (!a.displayName && !a.avatar) return null;
     return {
@@ -440,12 +455,35 @@ export class SessionClient {
     };
   }
 
+  /** @internal profile fields for DataMessage/MessageRequestResponse */
+  outgoingProfileProto(): { profile?: SessionProtos.ILokiProfile; profileKey?: Uint8Array } {
+    const p = this.outgoingProfile();
+    if (!p) return {};
+    const profile: SessionProtos.ILokiProfile = { displayName: p.displayName, lastUpdateSeconds: p.updatedAtSeconds };
+    if (p.avatarUrl && p.avatarKey?.length === 32) {
+      profile.profilePicture = p.avatarUrl;
+      return { profile, profileKey: p.avatarKey };
+    }
+    return { profile };
+  }
+
+  /** @internal */
+  async storeAvatarBytes(convoId: string, data: Uint8Array) {
+    await this.vault.putBytes(`avatar:${convoId}`, data);
+    const c = this.convos.get(convoId);
+    if (c?.avatar) {
+      c.avatar.state = 'ready';
+      c.avatar.localId = `avatar:${convoId}`;
+    }
+  }
+
   async getAvatarBytes(convoId: string | 'me'): Promise<Uint8Array | undefined> {
     const key = convoId === 'me' || convoId === this.sessionId ? 'avatar:me' : `avatar:${convoId}`;
     return this.vault.getBytes(key);
   }
 
-  private applyIncomingProfile(convoId: string, profile: SessionProtos.ILokiProfile | null | undefined, profileKey?: Uint8Array | null) {
+  /** @internal */
+  applyIncomingProfile(convoId: string, profile: SessionProtos.ILokiProfile | null | undefined, profileKey?: Uint8Array | null) {
     if (!profile || convoId === this.sessionId) return;
     const c = this.getOrCreateConvo(convoId);
     const updatedAt = num(profile.lastUpdateSeconds);
@@ -587,6 +625,7 @@ export class SessionClient {
       }
       const dms = byNs.get(NS.Default) ?? [];
       for (const m of dms) await this.handleSwarmMessage(m);
+      await this.groups.pollAll();
       if (this.restoring && !more) {
         this.restoring = false;
         this.account.restoring = false;
@@ -711,16 +750,17 @@ export class SessionClient {
   }
 
   private applyUserGroupsConfig(cfg: ParsedConfig) {
-    const groups = btDict(cfg.data.get('g'));
     const communities = btDict(cfg.data.get('o'));
     let nComm = 0;
     if (communities) for (const v of communities.values()) nComm += btDict(btDict(v)?.get('R'))?.size ?? 0;
-    this.configs.pendingGroups = groups?.size ?? 0;
+    this.groups.restoreFromUserGroups(readUserGroups(cfg.data));
+    this.configs.pendingGroups = 0;
     this.configs.pendingCommunities = nComm;
     this.markDirty('configs');
   }
 
-  private recomputeUnread(c: Conversation) {
+  /** @internal */
+  recomputeUnread(c: Conversation) {
     const msgs = this.messages.get(c.id) ?? [];
     c.unread = msgs.filter(m => !m.outgoing && !m.deleted && m.sentAt > c.lastReadTs && m.kind === 'visible').length;
   }
@@ -802,7 +842,17 @@ export class SessionClient {
     }
   }
 
-  private addSystemMessage(convoId: string, author: string, sentAt: number, kind: Message['kind'], hash?: string, body?: string) {
+  /** @internal */
+  addSystemMessage(
+    convoId: string,
+    author: string,
+    sentAt: number,
+    kind: Message['kind'],
+    hash?: string,
+    body?: string,
+    invite?: { name: string; url?: string },
+    expiration?: { mode: ExpirationMode; seconds: number }
+  ) {
     if (this.findMessage(convoId, author, sentAt)) return;
     const c = this.getOrCreateConvo(convoId);
     this.insertMessage({
@@ -816,6 +866,9 @@ export class SessionClient {
       body,
       attachments: [],
       hash,
+      invite,
+      expirationMode: expiration?.mode,
+      expirationSeconds: expiration?.seconds,
     });
     c.lastActivity = Math.max(c.lastActivity, sentAt);
     this.touchConvo(c);
@@ -827,32 +880,53 @@ export class SessionClient {
     const fromUs = sender === this.sessionId;
     const syncTarget = dm.syncTarget || '';
     if (syncTarget && !fromUs) return; // sync messages can only come from our own devices
-    const convoId = fromUs ? syncTarget : sender;
-    if (!convoId) return;
 
     if (dm.groupUpdateMessage) {
-      const inv = dm.groupUpdateMessage.inviteMessage;
-      if (inv && !fromUs) {
-        this.getOrCreateConvo(sender);
-        this.addSystemMessage(sender, sender, sentAt, 'group-invite', m.hash);
-        const msg = this.findMessage(sender, sender, sentAt);
-        if (msg) msg.invite = { name: inv.name };
-      }
+      // invites and promotions to 03 groups arrive as 1o1 messages
+      if (!fromUs) await this.groups.handleDirectGroupUpdate(sender, sentAt, dm.groupUpdateMessage, dm, m.hash);
       return;
     }
-    if (!isSessionId(convoId)) {
-      this.log('info', `ignoring message for unsupported conversation type ${convoId.slice(0, 2)}`);
+    const convoId = fromUs ? syncTarget : sender;
+    if (!convoId || !isSessionId(convoId)) {
+      if (convoId) this.log('info', `ignoring 1o1 message for conversation type ${convoId.slice(0, 2)}`);
       return;
     }
+    await this.ingestDataMessage({ convoId, sender, sentAt, hash: m.hash, content: d.content, dm, isGroup: false, retrieveExpiration: m.expiration });
+  }
+
+  /**
+   * Shared handling of a DataMessage for 1o1 conversations (incl. synced messages from our other
+   * devices) and groups: profiles, disappearing timer updates, reactions, visible messages.
+   * @internal
+   */
+  async ingestDataMessage(ctx: {
+    convoId: string;
+    sender: string;
+    sentAt: number;
+    hash: string;
+    content: SessionProtos.Content;
+    dm: SessionProtos.DataMessage;
+    isGroup: boolean;
+    retrieveExpiration?: number;
+  }) {
+    const { convoId, sender, sentAt, dm, content, isGroup } = ctx;
+    const fromUs = sender === this.sessionId;
+    if (!fromUs && this.convos.get(sender)?.blocked && !isGroup) return;
     if (!fromUs) this.applyIncomingProfile(sender, dm.profile, dm.profileKey);
-    const exp = expirationFromContent(d.content);
+    let exp = expirationFromContent(content);
+    // groups only support "disappear after send"
+    if (isGroup && exp.mode === 'deleteAfterRead') exp = { mode: 'deleteAfterSend', seconds: exp.seconds };
     const c = this.getOrCreateConvo(convoId);
+    if (isGroup) c.type = 'group';
 
     if ((dm.flags ?? 0) & SessionProtos.DataMessage.Flags.EXPIRATION_TIMER_UPDATE) {
       if (this.findMessage(convoId, sender, sentAt)) return;
-      c.expirationMode = exp.mode;
-      c.expirationSeconds = exp.seconds;
-      this.touchConvo(c);
+      if (!isGroup) {
+        // in groups the timer lives in the group info config (set by admins)
+        c.expirationMode = exp.mode;
+        c.expirationSeconds = exp.seconds;
+        this.touchConvo(c);
+      }
       this.insertMessage({
         id: uuid(),
         convoId,
@@ -864,7 +938,7 @@ export class SessionClient {
         attachments: [],
         expirationMode: exp.mode,
         expirationSeconds: exp.seconds,
-        hash: m.hash,
+        hash: ctx.hash,
       });
       return;
     }
@@ -879,7 +953,7 @@ export class SessionClient {
 
     const existing = this.findMessage(convoId, sender, sentAt);
     if (existing) {
-      if (!existing.hash) existing.hash = m.hash;
+      if (!existing.hash) existing.hash = ctx.hash;
       return;
     }
     const attachments: Array<Attachment> = (dm.attachments ?? []).slice(0, 32).map(p => ({
@@ -908,7 +982,7 @@ export class SessionClient {
       attachments,
       quote: dm.quote ? { id: num(dm.quote.id), author: dm.quote.author } : undefined,
       status: fromUs ? 'sent' : undefined,
-      hash: m.hash,
+      hash: ctx.hash,
       expirationMode: exp.mode !== 'off' ? exp.mode : undefined,
       expirationSeconds: exp.mode !== 'off' ? exp.seconds : undefined,
     };
@@ -916,11 +990,13 @@ export class SessionClient {
     if (exp.mode === 'deleteAfterSend') msg.expiresAt = sentAt + exp.seconds * 1000;
     if (exp.mode === 'deleteAfterRead' && fromUs) msg.expiresAt = sentAt + exp.seconds * 1000;
     if (msg.expiresAt && msg.expiresAt <= this.net.now()) return; // already expired
-    if (m.expiration && !msg.expiresAt && exp.mode !== 'off') msg.expiresAt = m.expiration;
-
-    if (fromUs) {
-      c.approved = true; // we sent a message from another device
+    if (ctx.retrieveExpiration && !msg.expiresAt && exp.mode === 'deleteAfterRead') {
+      // the swarm copy only expires earlier than its normal TTL if one of our devices already read
+      // it and shortened its expiry (see markRead); then the countdown has started
+      if (ctx.retrieveExpiration < sentAt + TTL.CONTENT - 60_000) msg.expiresAt = ctx.retrieveExpiration;
     }
+
+    if (fromUs && !isGroup) c.approved = true; // we sent a message from another device
     c.hidden = false;
     c.lastActivity = Math.max(c.lastActivity, sentAt);
     this.insertMessage(msg);
@@ -930,6 +1006,16 @@ export class SessionClient {
     }
     this.touchConvo(c);
     if (this.shouldAutoDownload(c, msg)) for (const a of attachments) void this.downloadAttachment(msg.id, a.id);
+  }
+
+  /** @internal UnsendRequest received in a group */
+  handleUnsendIn(convoId: string, sender: string, u: SessionProtos.IUnsendRequest) {
+    if ((u.author ?? '') !== sender) return;
+    const m = this.findMessage(convoId, sender, num(u.timestamp));
+    if (m) {
+      this.markDeleted(m);
+      this.touchMessages(convoId);
+    }
   }
 
   private shouldAutoDownload(c: Conversation, msg: Message) {
@@ -999,7 +1085,8 @@ export class SessionClient {
     }
   }
 
-  private markDeleted(m: Message) {
+  /** @internal */
+  markDeleted(m: Message) {
     m.deleted = true;
     m.body = undefined;
     for (const a of m.attachments) void this.vault.delete(`att:${a.id}`).catch(() => undefined);
@@ -1061,7 +1148,8 @@ export class SessionClient {
 
   // ===================================================================== sending
 
-  private async storeTo(destination: string, data: Uint8Array, ttl: number): Promise<string | undefined> {
+  /** @internal */
+  async storeTo(destination: string, data: Uint8Array, ttl: number): Promise<string | undefined> {
     const { results } = await this.net.swarmBatch(destination, () => [storeRequest(destination, data, ttl, this.net.now())]);
     const r = results[0];
     if (r.code !== 200) throw new Error(`store failed (${r.code})`);
@@ -1069,10 +1157,12 @@ export class SessionClient {
   }
 
   private ttlFor(mode: ExpirationMode, seconds: number) {
-    return mode === 'deleteAfterSend' && seconds ? Math.min(seconds * 1000, TTL.CONTENT) : TTL.CONTENT;
+    // storage servers reject TTLs below 10s; the local copy still disappears exactly on time
+    return mode === 'deleteAfterSend' && seconds ? Math.max(10_000, Math.min(seconds * 1000, TTL.CONTENT)) : TTL.CONTENT;
   }
 
-  private async networkNow(): Promise<number> {
+  /** @internal */
+  async networkNow(): Promise<number> {
     try {
       await this.net.syncTime();
     } catch {
@@ -1105,6 +1195,12 @@ export class SessionClient {
     if (body.length > 2000) throw new Error('Messages are limited to 2000 characters');
     const c = this.getOrCreateConvo(convoId);
     if (c.blocked) throw new Error('Unblock this contact to send a message');
+    if (isGroupId(convoId)) {
+      const g = this.groups.get(convoId);
+      if (!g) throw new Error('Unknown group');
+      if (g.kicked || g.destroyed) throw new Error('You can no longer send messages to this group');
+      if (g.invitePending) throw new Error('Accept the group invite first');
+    }
     const sentAt = await this.networkNow();
     const msg: Message = {
       id: uuid(),
@@ -1201,6 +1297,21 @@ export class SessionClient {
       this.touchMessages(msg.convoId);
       const expiration = { mode: msg.expirationMode ?? 'off', seconds: msg.expirationSeconds ?? 0 } as { mode: ExpirationMode; seconds: number };
       const ttl = this.ttlFor(expiration.mode, expiration.seconds);
+      if (isGroupId(msg.convoId)) {
+        const content = M.visibleMessage({
+          sentAt: msg.sentAt,
+          body: msg.body,
+          attachments: pointers,
+          quote: msg.quote,
+          profile: this.outgoingProfile(),
+          expiration,
+        });
+        msg.hash = await this.groups.sendContent(msg.convoId, content, msg.sentAt, ttl);
+        msg.status = 'sent';
+        this.touchMessages(msg.convoId);
+        this.emit();
+        return;
+      }
       if (!isNts && (wasRequest || (!c.approvedMe && (this.messages.get(c.id) ?? []).some(m => !m.outgoing)))) {
         await this.sendRequestResponse(c, msg.sentAt - 100).catch(e => this.log('warn', `request response failed: ${e.message}`));
       }
@@ -1255,6 +1366,10 @@ export class SessionClient {
 
   /** Accept a message request (sends a MessageRequestResponse like the official apps). */
   async acceptRequest(convoId: string) {
+    if (isGroupId(convoId)) {
+      await this.groups.acceptInvite(convoId);
+      return;
+    }
     const c = this.getOrCreateConvo(convoId);
     c.approved = true;
     c.hidden = false;
@@ -1268,6 +1383,12 @@ export class SessionClient {
   declineRequest(convoId: string, block = false) {
     const c = this.convos.get(convoId);
     if (!c) return;
+    if (isGroupId(convoId)) {
+      const inviter = this.groups.get(convoId)?.invitedBy;
+      void this.groups.leaveGroup(convoId);
+      if (block && inviter) this.setBlocked(inviter, true);
+      return;
+    }
     this.deleteConversation(convoId);
     if (block) this.setBlocked(convoId, true);
   }
@@ -1317,8 +1438,19 @@ export class SessionClient {
   }
 
   /** Deletes one of our messages for everyone (UnsendRequest), and our swarm copy. */
+  canDeleteForEveryone(messageId: string): boolean {
+    const msg = this.findMessageById(messageId);
+    if (!msg || msg.deleted || msg.kind !== 'visible') return false;
+    if (isGroupId(msg.convoId)) return this.groups.canDeleteForEveryone(msg);
+    return msg.outgoing;
+  }
+
   async deleteForEveryone(messageId: string) {
     const msg = this.findMessageById(messageId);
+    if (msg && isGroupId(msg.convoId)) {
+      await this.groups.deleteForEveryone(msg);
+      return;
+    }
     if (!msg || !msg.outgoing) throw new Error('You can only delete your own messages for everyone');
     const sentAt = await this.networkNow();
     const content = M.unsendRequest(sentAt, { timestamp: msg.sentAt, author: this.sessionId });
@@ -1348,6 +1480,11 @@ export class SessionClient {
     });
     this.emit();
     const expiration = { mode: 'off' as ExpirationMode, seconds: 0 };
+    if (isGroupId(msg.convoId)) {
+      const content = M.visibleMessage({ sentAt, reaction, profile: this.outgoingProfile(), expiration });
+      await this.groups.sendContent(msg.convoId, content, sentAt, TTL.CONTENT);
+      return;
+    }
     if (msg.convoId !== this.sessionId) {
       const content = M.visibleMessage({ sentAt, reaction, profile: this.outgoingProfile(), expiration });
       await this.storeTo(msg.convoId, encodeFor1o1(content, this.id, sentAt, msg.convoId), TTL.CONTENT);
@@ -1356,7 +1493,22 @@ export class SessionClient {
     await this.storeTo(this.sessionId, encodeFor1o1(sync, this.id, sentAt, this.sessionId), TTL.CONTENT).catch(() => undefined);
   }
 
+  /** Which disappearing modes a conversation supports (same rules as session-desktop). */
+  expirationModes(convoId: string): Array<ExpirationMode> {
+    if (isGroupId(convoId) || convoId === this.sessionId) return ['off', 'deleteAfterSend'];
+    return ['off', 'deleteAfterRead', 'deleteAfterSend'];
+  }
+
+  canChangeExpiration(convoId: string): boolean {
+    return !isGroupId(convoId) || this.groups.isAdmin(convoId);
+  }
+
   async setExpiration(convoId: string, mode: ExpirationMode, seconds: number) {
+    if (!this.expirationModes(convoId).includes(mode)) throw new Error('This conversation does not support that disappearing mode');
+    if (isGroupId(convoId)) {
+      await this.groups.setGroupExpiration(convoId, mode === 'off' ? 0 : seconds);
+      return;
+    }
     const c = this.getOrCreateConvo(convoId);
     const sentAt = await this.networkNow();
     c.expirationMode = mode;
@@ -1395,7 +1547,7 @@ export class SessionClient {
       files.push({ data, contentType: a.contentType, fileName: a.fileName, width: a.width, height: a.height, durationMs: a.durationMs, voice: a.flags === 1 });
     }
     for (const t of targets) {
-      this.startConversation(t);
+      if (!isGroupId(t)) this.startConversation(t);
       await this.sendMessage(t, { body: msg.body, files });
     }
   }
@@ -1406,6 +1558,7 @@ export class SessionClient {
     const msgs = this.messages.get(convoId) ?? [];
     const now = this.net.now();
     const toReceipt: Array<number> = [];
+    const shorten: Array<{ hash: string; expiresAt: number }> = [];
     let latest = c.lastReadTs;
     let changed = false;
     for (const m of msgs) {
@@ -1416,6 +1569,7 @@ export class SessionClient {
       }
       if (m.expirationMode === 'deleteAfterRead' && m.expirationSeconds && !m.expiresAt) {
         m.expiresAt = now + m.expirationSeconds * 1000;
+        if (m.hash && !isGroupId(convoId)) shorten.push({ hash: m.hash, expiresAt: m.expiresAt });
         changed = true;
       }
     }
@@ -1429,7 +1583,14 @@ export class SessionClient {
       this.touchMessages(convoId);
       this.emit();
     }
-    if (toReceipt.length && this.settings.readReceipts && c.approved && convoId !== this.sessionId && !this.restoring) {
+    if (shorten.length) {
+      // like the official clients: once read, "disappear after read" messages are also removed from the swarm on time
+      const expiry = Math.min(...shorten.map(x => x.expiresAt));
+      void this.net
+        .swarmBatch(this.sessionId, () => [expireRequest(this.id, shorten.map(x => x.hash), expiry, 'shorten')])
+        .catch(e => this.log('warn', `swarm expiry update failed: ${e.message}`));
+    }
+        if (toReceipt.length && this.settings.readReceipts && c.approved && convoId !== this.sessionId && !isGroupId(convoId) && !this.restoring) {
       void (async () => {
         const sentAt = await this.networkNow();
         await this.storeTo(convoId, encodeFor1o1(M.readReceipt(sentAt, toReceipt), this.id, sentAt, convoId), TTL.CONTENT);
@@ -1439,7 +1600,7 @@ export class SessionClient {
 
   /** Called by the composer on input; throttled typing indicators (only if enabled). */
   userTyping(convoId: string, typing: boolean) {
-    if (!this.settings.typingIndicators || convoId === this.sessionId) return;
+    if (!this.settings.typingIndicators || convoId === this.sessionId || isGroupId(convoId)) return;
     const c = this.convos.get(convoId);
     if (!c?.approved) return;
     const last = this.lastTypingSent.get(convoId) ?? 0;

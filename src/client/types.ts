@@ -11,6 +11,8 @@ export type Avatar = {
 
 export type Conversation = {
   id: string;
+  /** 'group' for 03-prefixed closed groups */
+  type?: 'private' | 'group';
   name?: string;
   nickname?: string;
   avatar?: Avatar;
@@ -65,6 +67,9 @@ export type MessageKind =
   | 'screenshot'
   | 'request-accepted'
   | 'group-invite'
+  | 'group-update'
+  | 'group-kicked'
+  | 'group-destroyed'
   | 'community-invite';
 
 export type Message = {
@@ -133,3 +138,38 @@ export type OutgoingFile = {
 };
 
 export type NetStatus = 'starting' | 'connecting' | 'online' | 'offline';
+
+/**
+ * Disappearing message timers offered by the official clients
+ * (session-desktop ts/session/disappearing_messages/timerOptions.ts, production values).
+ */
+export const DISAPPEAR_AFTER_READ_OPTIONS = [300, 3600, 43200, 86400, 604800, 1209600];
+export const DISAPPEAR_AFTER_SEND_OPTIONS = [43200, 86400, 604800, 1209600];
+export const DEFAULT_DISAPPEAR_AFTER_READ = 43200;
+export const DEFAULT_DISAPPEAR_AFTER_SEND = 86400;
+
+export function formatTimer(seconds: number): string {
+  if (!seconds) return 'Off';
+  const units: Array<[number, string, string]> = [
+    [1209600 / 2, 'week', 'weeks'],
+    [86400, 'day', 'days'],
+    [3600, 'hour', 'hours'],
+    [60, 'minute', 'minutes'],
+    [1, 'second', 'seconds'],
+  ];
+  for (const [n, one, many] of units) {
+    if (seconds >= n && seconds % n === 0) {
+      const v = seconds / n;
+      return `${v} ${v === 1 ? one : many}`;
+    }
+  }
+  return `${seconds} seconds`;
+}
+
+export function formatTimerShort(seconds: number): string {
+  if (seconds >= 604800 && seconds % 604800 === 0) return `${seconds / 604800}w`;
+  if (seconds >= 86400 && seconds % 86400 === 0) return `${seconds / 86400}d`;
+  if (seconds >= 3600 && seconds % 3600 === 0) return `${seconds / 3600}h`;
+  if (seconds >= 60 && seconds % 60 === 0) return `${seconds / 60}m`;
+  return `${seconds}s`;
+}

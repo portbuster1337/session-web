@@ -85,6 +85,20 @@ export function deleteHashesRequest(id: Identity, hashes: Array<string>) {
   };
 }
 
+/** Shorten (or extend) the expiry of messages in our own swarm ("expire" RPC). */
+export function expireRequest(id: Identity, hashes: Array<string>, expiryMs: number, mode: 'shorten' | 'extend' | '' = 'shorten') {
+  const params: Record<string, unknown> = {
+    pubkey: id.sessionId,
+    pubkey_ed25519: toHex(id.edPk),
+    signature: signRequest(id, `expire${mode}${expiryMs}${hashes.join('')}`),
+    messages: hashes,
+    expiry: expiryMs,
+  };
+  if (mode === 'shorten') params.shorten = true;
+  if (mode === 'extend') params.extend = true;
+  return { method: 'expire', params };
+}
+
 export type RetrievedMessage = {
   hash: string;
   data: string;
