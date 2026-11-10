@@ -17,8 +17,10 @@
   "dependencies": {
     "fzstd": "^0.1.1",
     "libsodium-wrappers-sumo": "^0.8.4",
+    "lucide-preact": "^0.577.0",
     "preact": "^10.29.8",
-    "protobufjs": "^8.8.1"
+    "protobufjs": "^8.8.1",
+    "qrcode-generator": "^1.5.2"
   },
   "devDependencies": {
     "@types/libsodium-wrappers-sumo": "^0.7.8",
