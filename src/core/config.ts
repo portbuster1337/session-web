@@ -27,8 +27,12 @@ const DOMAINS: Record<number, string> = {
   5: 'UserGroups',
 };
 
-/** UserProfile does not accept protobuf-wrapped messages; the other user configs do. */
-const ACCEPTS_PROTOBUF: Record<number, boolean> = { 2: false, 3: true, 4: true, 5: true };
+/**
+ * Legacy protobuf wrapping: libsession master only accepts it for contacts/convo-info/user-groups,
+ * but the libsession shipped with current clients (libsession_util_nodejs v0.7.5) also wraps
+ * UserProfile. Unwrapping is attempted for all user configs and falls back to the raw message.
+ */
+const ACCEPTS_PROTOBUF: Record<number, boolean> = { 2: true, 3: true, 4: true, 5: true };
 
 const KIND_FOR_NS: Record<number, number> = { 2: 1, 3: 2, 4: 3, 5: 4 };
 

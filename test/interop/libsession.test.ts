@@ -1,0 +1,207 @@
+// Cross-checks the web client's protocol code against the official libsession-util (C++), built from
+// the libsession_util_nodejs v0.7.5 sources (what Session Desktop 1.18.3 ships). Requires the oracle
+// binary (see test/oracle/build.sh); skipped if it is missing.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { sodiumReady, sodium } from '../../src/core/sodium';
+import { fromHex, toHex, utf8, fromUtf8, randomBytes } from '../../src/core/bytes';
+import { identityFromSeed } from '../../src/core/keys';
+import { AttachmentDomain, attachmentDecrypt, attachmentEncrypt } from '../../src/core/attachments';
+import { decode1o1, encodeFor1o1 } from '../../src/core/protocol';
+import { SessionProtos } from '../../src/core/proto';
+import {
+  buildRekey,
+  decryptGroupMessage,
+  encodeForGroup,
+  encryptForGroup,
+  incrementConfig,
+  makeSubaccount,
+  openGroupConfig,
+  parseConfigMessage,
+  parseKeysMessage,
+  readGroupInfo,
+  readGroupMembers,
+  sealGroupConfig,
+  setInfoField,
+  verifySubaccount,
+  writeGroupMember,
+} from '../../src/core/groups';
+import { parseConfigMessages, readContacts, readUserProfile } from '../../src/core/config';
+
+const ORACLE = process.env.SESSION_ORACLE || '/tmp/opencode/oracle';
+const have = existsSync(ORACLE);
+
+await sodiumReady();
+
+const tmp = mkdtempSync(join(tmpdir(), 'oracle-'));
+let fileNo = 0;
+process.on('exit', () => rmSync(tmp, { recursive: true, force: true }));
+
+function oracle(...rawArgs: Array<string>): Record<string, string> {
+  // large hex values go through files (argv is limited in size)
+  const args = rawArgs.map(a => {
+    if (a.length < 4096) return a;
+    const f = join(tmp, `arg${fileNo++}`);
+    writeFileSync(f, a);
+    return `@${f}`;
+  });
+  const out = execFileSync(ORACLE, args, { maxBuffer: 256 * 1024 * 1024 }).toString();
+  const r: Record<string, string> = {};
+  const multi: Record<string, Array<string>> = {};
+  for (const line of out.split('\n')) {
+    const i = line.indexOf('=');
+    if (i < 0) continue;
+    const k = line.slice(0, i);
+    const v = line.slice(i + 1);
+    if (k in r) (multi[k] ??= [r[k]]).push(v);
+    r[k] = v;
+  }
+  for (const [k, v] of Object.entries(multi)) r[k] = v.join('\n');
+  if (r.error) throw new Error(`oracle error: ${r.error}`);
+  return r;
+}
+
+test('attachments: byte-identical deterministic encryption vs libsession, both directions', { skip: !have }, () => {
+  const seed = randomBytes(32);
+  for (const n of [0, 1, 100, 4054, 33333, 100000, 300000]) {
+    const data = randomBytes(n);
+    for (const domain of [AttachmentDomain.ATTACHMENT, AttachmentDomain.PROFILE_PIC]) {
+      const ours = attachmentEncrypt(seed, data, domain);
+      const theirs = oracle('attenc', toHex(seed), String(domain), toHex(data));
+      assert.equal(toHex(ours.key), theirs.key, `key n=${n}`);
+      assert.equal(toHex(ours.encrypted), theirs.enc, `ciphertext n=${n}`);
+      assert.equal(oracle('attdec', toHex(ours.key), toHex(ours.encrypted)).data, toHex(data));
+      assert.equal(toHex(attachmentDecrypt(fromHex(theirs.enc), fromHex(theirs.key))), toHex(data));
+    }
+  }
+});
+
+test('1o1 envelopes: web encode -> libsession decode_envelope, and libsession encode_for_1o1 -> web decode', { skip: !have }, () => {
+  const aSeed = randomBytes(32);
+  const bSeed = randomBytes(32);
+  const a = identityFromSeed(aSeed);
+  const b = identityFromSeed(bSeed);
+  const ts = Date.now();
+  const content = SessionProtos.Content.encode({ sigTimestamp: ts, dataMessage: { body: 'web -> libsession ✓', profile: { displayName: 'Web' } } }).finish();
+  const ours = encodeFor1o1(content, a, ts, b.sessionId);
+  const dec = oracle('decode1o1', toHex(bSeed), toHex(ours));
+  assert.equal(dec.sender, a.sessionId);
+  assert.equal(Number(dec.ts), ts);
+  assert.equal(dec.content, toHex(content));
+
+  const content2 = SessionProtos.Content.encode({ sigTimestamp: ts + 1, dataMessage: { body: 'libsession -> web ✓' } }).finish();
+  const theirs = oracle('encode1o1', toHex(bSeed), a.sessionId, String(ts + 1), toHex(content2));
+  const d = decode1o1(fromHex(theirs.payload), a);
+  assert.equal(d.senderSessionId, b.sessionId);
+  assert.equal(d.envelopeTimestamp, ts + 1);
+  assert.equal(d.content.dataMessage?.body, 'libsession -> web ✓');
+});
+
+test('groups: a group created by libsession (admin) is fully readable by the web client (member)', { skip: !have }, () => {
+  const gSeed = randomBytes(32);
+  const gKp = sodium().crypto_sign_seed_keypair(gSeed);
+  const groupId = `03${toHex(gKp.publicKey)}`;
+  const adminSeed = randomBytes(32);
+  const admin = identityFromSeed(adminSeed);
+  const meSeed = randomBytes(32);
+  const me = identityFromSeed(meSeed);
+  const other = identityFromSeed(randomBytes(32));
+  const r = oracle('group_admin_create', toHex(gSeed), toHex(adminSeed), 'Oracle Group', me.sessionId, other.sessionId);
+
+  const parsed = parseKeysMessage(fromHex(r.keys), gKp.publicKey, Date.now(), { member: me });
+  assert.equal(parsed.keys.length, 1);
+  assert.equal(toHex(parsed.keys[0].key), r.enckey);
+  const keys = [parsed.keys[0].key];
+  const info = parseConfigMessage(openGroupConfig(fromHex(r.info), keys, 'groups::Info')!, gKp.publicKey);
+  assert.equal(readGroupInfo(info.data).name, 'Oracle Group');
+  assert.equal(readGroupInfo(info.data).description, 'made by libsession');
+  const members = readGroupMembers(parseConfigMessage(openGroupConfig(fromHex(r.members), keys, 'groups::Members')!, gKp.publicKey).data);
+  assert.equal(members.length, 3);
+  assert.ok(members.find(m => m.sessionId === admin.sessionId && m.admin && m.name === 'Oracle Admin'));
+  assert.ok(members.find(m => m.sessionId === me.sessionId && !m.admin && m.inviteStatus === 1));
+  const msg = decryptGroupMessage(keys, gKp.publicKey, fromHex(r.msg));
+  assert.equal(msg.sessionId, admin.sessionId);
+  assert.equal(fromUtf8(msg.plaintext), 'hello from libsession');
+  // the subaccount auth issued by libsession verifies for us (and not for someone else)
+  const auth = fromHex(r[`auth_${me.sessionId}`]);
+  assert.ok(verifySubaccount(groupId, me, auth));
+  assert.equal(verifySubaccount(groupId, other, auth), false);
+});
+
+test('groups: a group created by the web client (admin) is accepted by libsession (member)', { skip: !have }, () => {
+  const gKp = sodium().crypto_sign_keypair();
+  const groupId = `03${toHex(gKp.publicKey)}`;
+  const me = identityFromSeed(randomBytes(32));
+  const memberSeed = randomBytes(32);
+  const member = identityFromSeed(memberSeed);
+  const allMembers = [me.sessionId, member.sessionId];
+
+  const { message: keysMsg, key } = buildRekey(gKp.privateKey, allMembers, 0);
+  const infoData = new Map();
+  setInfoField(infoData, 'n', 'Web Group');
+  setInfoField(infoData, 'o', 'made by the web client');
+  setInfoField(infoData, 'c', Math.floor(Date.now() / 1000));
+  const info1 = incrementConfig(null, infoData, gKp.privateKey);
+  // a second revision, to exercise lagged diffs as libsession would see them
+  const infoData2 = new Map(infoData);
+  setInfoField(infoData2, 'n', 'Web Group (renamed)');
+  const info2 = incrementConfig(info1, infoData2, gKp.privateKey);
+  const memData = new Map();
+  writeGroupMember(memData, { sessionId: me.sessionId, name: 'Web Admin', admin: true, inviteStatus: 0, promotionStatus: 0, removedStatus: 0, supplement: false, profileUpdatedSeconds: 1 });
+  writeGroupMember(memData, { sessionId: member.sessionId, name: 'Invitee', admin: false, inviteStatus: 1, promotionStatus: 0, removedStatus: 0, supplement: false, profileUpdatedSeconds: 0 });
+  const mem1 = incrementConfig(null, memData, gKp.privateKey);
+  const content = SessionProtos.Content.encode({ sigTimestamp: 5, dataMessage: { body: 'hi from web admin' } }).finish();
+  const raw = encryptForGroup(me.edSk, gKp.publicKey, key, content);
+  const env = encodeForGroup(content, me, 5, groupId, key);
+
+  const r = oracle(
+    'group_member_load',
+    toHex(memberSeed),
+    toHex(gKp.publicKey),
+    toHex(keysMsg),
+    toHex(sealGroupConfig(info2.serialized, key, 'groups::Info')),
+    toHex(sealGroupConfig(mem1.serialized, key, 'groups::Members')),
+    toHex(raw),
+    toHex(env)
+  );
+  assert.equal(r.got_key, '1');
+  assert.equal(r.info_accepted, '1');
+  assert.equal(r.members_accepted, '1');
+  assert.equal(r.name, 'Web Group (renamed)');
+  assert.equal(r.description, 'made by the web client');
+  const ms = r.member.split('\n');
+  assert.ok(ms.includes(`${me.sessionId}:Web Admin:1:0`), ms.join(','));
+  assert.ok(ms.includes(`${member.sessionId}:Invitee:0:1`), ms.join(','));
+  const senders = r.msg_sender.split('\n');
+  const plains = r.msg_plain.split('\n');
+  assert.deepEqual(senders, [me.sessionId, me.sessionId]);
+  assert.equal(plains[0], toHex(content));
+  // the second message is a full group Envelope; libsession hands back the envelope bytes
+  assert.equal(SessionProtos.Content.decode(SessionProtos.Envelope.decode(fromHex(plains[1])).content!).dataMessage?.body, 'hi from web admin');
+
+  // subaccount issued by the web admin verifies in libsession
+  assert.equal(oracle('verify_subaccount', groupId, toHex(memberSeed), toHex(makeSubaccount(gKp.privateKey, member.sessionId))).valid, '1');
+});
+
+test('user configs pushed by libsession (profile, contacts) are read by the web client', { skip: !have }, () => {
+  const seed = randomBytes(32);
+  const us = identityFromSeed(seed);
+  const friend = identityFromSeed(randomBytes(32));
+  const r = oracle('user_configs', toHex(seed), 'Restored Name', friend.sessionId, 'Friend Name');
+  const profile = parseConfigMessages([{ hash: 'h1', data: fromHex(r.profile) }], us, 2)!;
+  const p = readUserProfile(profile);
+  assert.equal(p.name, 'Restored Name');
+  assert.equal(p.avatarUrl, 'http://filev2.getsession.org/file/abcdef#d');
+  assert.equal(toHex(p.avatarKey!), '42'.repeat(32));
+  const contacts = readContacts(parseConfigMessages([{ hash: 'h2', data: fromHex(r.contacts) }], us, 3)!);
+  assert.equal(contacts.length, 1);
+  assert.equal(contacts[0].sessionId, friend.sessionId);
+  assert.equal(contacts[0].name, 'Friend Name');
+  assert.equal(contacts[0].nickname, 'nick');
+  assert.ok(contacts[0].approved && contacts[0].approvedMe);
+  void utf8;
+});
