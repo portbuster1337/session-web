@@ -59,7 +59,7 @@ test('A -> B 1o1 message via swarm store + authenticated retrieve', async () => 
   assert.equal(stored.results[0].code, 200, JSON.stringify(stored.results[0]));
   console.log('store result', JSON.stringify(stored.results[0].body).slice(0, 200));
 
-  let found: ReturnType<typeof decode1o1> | null = null;
+  let found = null as ReturnType<typeof decode1o1> | null;
   for (let i = 0; i < 10 && !found; i++) {
     const { results } = await net.swarmBatch(b.sessionId, () => [retrieveRequest(b, NS.Default, '', net.now())]);
     assert.equal(results[0].code, 200, JSON.stringify(results[0]));

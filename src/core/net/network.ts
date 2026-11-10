@@ -430,7 +430,7 @@ export class Network {
    */
   async swarmBatch(
     pubkey: string,
-    build: () => Array<{ method: string; params: unknown }>,
+    build: (node: Snode) => Array<{ method: string; params: unknown }>,
     opts: { attempts?: number; timeoutMs?: number; preferred?: Snode } = {}
   ): Promise<{ node: Snode; results: Array<BatchResult> }> {
     const attempts = opts.attempts ?? 4;
@@ -450,7 +450,7 @@ export class Network {
           : (sample(candidates) as Snode);
       tried.add(node.ed25519);
       try {
-        const results = await this.batchOnce(node, build(), 'batch', opts.timeoutMs);
+        const results = await this.batchOnce(node, build(node), 'batch', opts.timeoutMs);
         const wrong = results.find(r => r.code === 421);
         if (wrong) {
           this.updateSwarmFrom421(pubkey, wrong.body, node.ed25519);

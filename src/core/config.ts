@@ -142,7 +142,7 @@ export function parseConfigMessages(
         if (!(cnt instanceof Uint8Array) || cnt.length !== 1) continue;
         if (!(chunk instanceof Uint8Array) || !chunk.length) continue;
         const key = toHex(h);
-        const mp = multiparts.get(key) ?? { count: cnt[0], parts: new Map(), ids: [] };
+        const mp: Multipart = multiparts.get(key) ?? { count: cnt[0], parts: new Map<number, Uint8Array>(), ids: [] };
         if (mp.count !== cnt[0] || idx[0] >= mp.count || mp.count <= 1) continue;
         mp.parts.set(idx[0], chunk);
         mp.ids.push(msg.hash);
