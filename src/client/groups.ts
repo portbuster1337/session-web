@@ -596,6 +596,8 @@ export class GroupManager {
     if (sig && sig !== d.envelopeTimestamp) return;
     const sender = d.sender;
     const sentAt = d.envelopeTimestamp;
+    // deleted chats stay deleted (duress "delete chats")
+    if (sentAt < this.c.ignoreBefore) return;
     const dm = d.content.dataMessage as SessionProtos.DataMessage | undefined;
     if (dm?.groupUpdateMessage) {
       this.c.applyIncomingProfile(sender, dm.profile, dm.profileKey);

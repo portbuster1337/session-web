@@ -15,6 +15,9 @@ const OUT = path.join(ROOT, 'test-results');
 const PORT = 20000 + Math.floor(Math.random() * 1000);
 const BASE = `http://127.0.0.1:${PORT}/`;
 const PASSWORD = 'correct horse battery staple';
+const PASSWORD2 = 'second account in this browser';
+const DECOY_PASSWORD = 'decoy account password';
+const WIPE_PASSWORD = 'delete my chats please';
 const NET = 150_000; // generous: everything goes through 3-hop onion paths on the live network
 
 function chromePath(): string {
@@ -33,6 +36,8 @@ let browser: Browser | undefined;
 const contexts: Array<BrowserContext> = [];
 const pages = new Map<string, Page>();
 const pageErrors: Array<string> = [];
+/** each page's console output, shown when a step fails */
+const consoleLogs = new Map<string, Array<string>>();
 
 before(async () => {
   if (!HAVE_CHROME) return;
@@ -61,7 +66,11 @@ async function openBrowser(name: string): Promise<Page> {
   const page = await ctx.newPage();
   page.setDefaultTimeout(30_000);
   page.on('pageerror', e => pageErrors.push(`${name}: ${e.message}`));
+  const log: Array<string> = [];
+  consoleLogs.set(name, log);
   page.on('console', m => {
+    log.push(`${new Date().toISOString().slice(11, 19)} ${m.type()} ${m.text()}`);
+    if (log.length > 200) log.shift();
     // failed onion requests (e.g. an unreachable guard node) are retried by the client
     if (m.type() === 'error' && !m.text().startsWith('Failed to load resource')) pageErrors.push(`${name} console: ${m.text()}`);
   });
@@ -83,6 +92,7 @@ async function step<T>(what: string, fn: () => Promise<T>): Promise<T> {
     return r;
   } catch (e) {
     console.log(`  FAIL ${what}: ${(e as Error).message}`);
+    for (const [name, log] of consoleLogs) if (log.length) console.log(`  --- ${name} console:\n    ${log.slice(-40).join('\n    ')}`);
     await screenshots('failure');
     throw e;
   }
@@ -140,6 +150,36 @@ async function trustSender(page: Page) {
   const dlg = page.getByRole('dialog', { name: 'Auto Download' });
   await dlg.getByText('Would you like to automatically download all files from').waitFor();
   await dlg.getByTestId('confirm-ok').click();
+}
+
+async function lock(page: Page) {
+  await page.getByRole('button', { name: 'Settings' }).first().click();
+  await page.getByRole('button', { name: 'Lock now' }).first().click();
+  await page.getByRole('heading', { name: 'Unlock Session Web' }).waitFor();
+}
+
+async function unlock(page: Page, password: string) {
+  await page.getByTestId('unlock-password').fill(password);
+  await page.getByRole('button', { name: 'Unlock' }).click();
+  await page.locator('.sidebar').waitFor({ timeout: 60_000 });
+}
+
+/** the Account ID shown when no conversation is open */
+const shownAccountId = async (page: Page) => (await page.locator('.empty-main .mono').innerText()).trim();
+
+/** the theme (and primary color) on the page, once it is applied */
+async function expectTheme(page: Page, theme: string, accent?: string) {
+  await page.waitForFunction(
+    ([t, a]) =>
+      document.documentElement.dataset.theme === t && (!a || getComputedStyle(document.documentElement).getPropertyValue('--accent').trim().toLowerCase() === a),
+    [theme, accent ?? ''],
+    { timeout: 10_000 }
+  );
+}
+
+async function openSecurity(page: Page) {
+  await page.getByRole('button', { name: 'Settings' }).first().click();
+  await page.locator('.settings-nav button', { hasText: 'Security' }).click();
 }
 
 async function confirm(page: Page, dialogTitle: string, text: string | RegExp) {
@@ -223,7 +263,7 @@ function assertOnlyCiphertext(dump: Awaited<ReturnType<typeof dumpBrowserStorage
   assert.equal(dump.serviceWorkers, 0, 'no service workers');
   const header = dump.records.find(r => r.store === 'meta' && r.key === 'header');
   assert.ok(header, 'vault header present');
-  assert.deepEqual(Object.keys(JSON.parse(header.value)).sort(), ['createdAt', 'kdf', 'mem', 'ops', 'salt', 'v', 'wrapped']);
+  assert.deepEqual(Object.keys(JSON.parse(header.value)).sort(), ['createdAt', 'kdf', 'mem', 'ops', 'salt', 'v']);
   const kv = dump.records.filter(r => r.store === 'kv');
   assert.ok(kv.length > 5, 'records were written');
   for (const r of kv) {
@@ -239,7 +279,7 @@ function assertOnlyCiphertext(dump: Awaited<ReturnType<typeof dumpBrowserStorage
     }
     for (const m of binaryMarkers) assert.ok(bytes.indexOf(m) < 0, `binary marker ${m.toString('hex')} found in a stored record`);
   }
-  for (const s of secrets) assert.ok(!header.value.includes(s), 'the vault header only holds KDF parameters and the wrapped key');
+  for (const s of secrets) assert.ok(!header.value.includes(s), 'the vault header only holds KDF parameters');
 }
 
 test(
@@ -495,6 +535,162 @@ test(
       await restored.getByRole('button', { name: 'Settings' }).first().click();
       await restored.getByTestId('message-requests-settings-menu-item').click();
       await restored.getByTestId('no-requests').waitFor();
+    });
+
+    await step('appearance: the themes and primary colors of Session Desktop, kept with the account (encrypted)', async () => {
+      await bob.getByRole('button', { name: 'Settings' }).first().click();
+      await bob.locator('.settings-nav button', { hasText: 'Appearance' }).click();
+      await expectTheme(bob, 'classic-dark', '#31f196'); // the default
+      await bob.getByTestId('classic-light-themes-settings-menu-item').click();
+      await expectTheme(bob, 'classic-light');
+      assert.equal(await bob.evaluate(() => getComputedStyle(document.querySelector('.main-pane')!).backgroundColor), 'rgb(249, 249, 249)');
+      await bob.getByRole('radio', { name: 'Primary color purple' }).click();
+      await expectTheme(bob, 'classic-light', '#c993ff');
+      // like Session Desktop, a theme comes with its own primary color
+      await bob.getByTestId('ocean-dark-themes-settings-menu-item').click();
+      await expectTheme(bob, 'ocean-dark', '#57c9fa');
+      await bob.getByRole('radio', { name: 'Primary color orange' }).click();
+      await expectTheme(bob, 'ocean-dark', '#fcb159');
+      await bob.keyboard.press('Escape');
+      await lock(bob);
+      // before unlocking nothing is known about the account: the lock screen follows the system
+      await expectTheme(bob, 'classic-light');
+      await unlock(bob, PASSWORD);
+      await expectTheme(bob, 'ocean-dark', '#fcb159');
+    });
+
+    let daveId = '';
+    await step('several accounts in one browser, each opened by its own app password', async () => {
+      await carol.getByRole('button', { name: 'Settings' }).first().click();
+      await carol.getByTestId('add-account-settings-menu-item').click();
+      await confirm(carol, 'Add Account', /locks this account first/);
+      await carol.getByRole('heading', { name: 'Add an account' }).waitFor();
+      await carol.getByRole('button', { name: 'Create account' }).click();
+      await carol.getByLabel('I have saved my recovery password').check();
+      await carol.getByRole('button', { name: 'Continue' }).click();
+      await carol.getByPlaceholder('Enter a display name').fill('Dave Web');
+      await carol.getByRole('button', { name: 'Continue' }).click();
+      await carol.getByTestId('password').fill(PASSWORD);
+      await carol.getByTestId('password2').fill(PASSWORD);
+      await carol.getByRole('button', { name: 'Create account' }).click();
+      await carol.getByText('This password is already used in this browser').waitFor({ timeout: 60_000 });
+      await carol.getByTestId('password').fill(PASSWORD2);
+      await carol.getByTestId('password2').fill(PASSWORD2);
+      await carol.getByRole('button', { name: 'Create account' }).click();
+      await carol.locator('.sidebar').waitFor({ timeout: 60_000 });
+      daveId = await shownAccountId(carol);
+      assert.match(daveId, /^05[0-9a-f]{64}$/);
+      assert.notEqual(daveId, c.id);
+      await carol.locator('.net-dot.online').waitFor({ timeout: NET });
+      await lock(carol);
+      await unlock(carol, PASSWORD);
+      assert.equal(await shownAccountId(carol), c.id, 'the first password opens the first account');
+      await lock(carol);
+      await unlock(carol, PASSWORD2);
+      assert.equal(await shownAccountId(carol), daveId, 'the second password opens the second account');
+      await carol.getByRole('button', { name: 'Settings' }).first().click();
+      assert.equal(await carol.getByTestId('display-name').inputValue(), 'Dave Web');
+      await carol.keyboard.press('Escape');
+    });
+
+    await step('duress password, decoy: a separate account with made-up chats; the real account stays hidden', async () => {
+      await openSecurity(alice);
+      await alice.getByTestId('add-duress').click();
+      await alice.getByTestId('duress-kind-decoy').check();
+      await alice.getByTestId('decoy-name').fill('Sam Decoyson');
+      await alice.getByTestId('duress-password').fill(DECOY_PASSWORD);
+      await alice.getByTestId('duress-password2').fill(DECOY_PASSWORD);
+      await alice.getByTestId('duress-add').click();
+      const editor = alice.getByRole('dialog', { name: 'Decoy chats' });
+      await editor.getByTestId('decoy-contact-name').fill('Aunt Matilda');
+      await editor.getByTestId('decoy-new-chat').click();
+      await editor.getByTestId('decoy-message-input').fill('Are you coming for dinner on Sunday?');
+      await editor.getByTestId('decoy-add-message').click();
+      await editor.getByTestId('decoy-message-input').fill('Yes, I will bring a cake');
+      await editor.getByTestId('decoy-add-message').click();
+      await editor.locator('.msg-row.in', { hasText: 'Are you coming for dinner on Sunday?' }).waitFor();
+      await editor.locator('.msg-row.out', { hasText: 'Yes, I will bring a cake' }).waitFor();
+      await alice.keyboard.press('Escape');
+      await alice.getByTestId('duress-entry').filter({ hasText: 'Sam Decoyson' }).waitFor();
+      await alice.waitForTimeout(500);
+      await alice.keyboard.press('Escape');
+      await lock(alice);
+      assertOnlyCiphertext(await dumpBrowserStorage(alice), [a.id, 'Sam Decoyson', 'Aunt Matilda', 'Are you coming for dinner', 'I will bring a cake'], []);
+
+      await unlock(alice, DECOY_PASSWORD);
+      const decoyId = await shownAccountId(alice);
+      assert.notEqual(decoyId, a.id, 'a different account');
+      await alice.locator('.convo-row', { hasText: 'Aunt Matilda' }).click();
+      await message(alice, 'Are you coming for dinner on Sunday?').waitFor();
+      await alice.locator('.msg-row.out', { hasText: 'Yes, I will bring a cake' }).waitFor();
+      assert.equal(await convoRow(alice, b.id).count(), 0, 'none of the real chats');
+      assert.equal(await alice.locator('.convo-row', { hasText: 'Web Group' }).count(), 0);
+      await alice.locator('.net-dot.online').waitFor({ timeout: NET });
+      await alice.getByRole('button', { name: 'Settings' }).first().click();
+      assert.equal(await alice.getByTestId('display-name').inputValue(), 'Sam Decoyson');
+      await alice.locator('.settings-nav button', { hasText: 'Security' }).click();
+      await alice.getByTestId('duress-passwords').getByText('No duress passwords.').waitFor();
+      await alice.keyboard.press('Escape');
+
+      await lock(alice);
+      await unlock(alice, PASSWORD);
+      assert.equal(await shownAccountId(alice), a.id);
+      await convoRow(alice, b.id).waitFor();
+      await openSecurity(alice);
+      await alice.getByTestId('duress-entry').filter({ hasText: 'Sam Decoyson' }).waitFor();
+      await alice.keyboard.press('Escape');
+    });
+
+    await step('duress password, "delete chats": all chats deleted here and in the swarm; the account keeps working', async () => {
+      await openSecurity(bob);
+      await bob.getByTestId('add-duress').click();
+      await bob.getByTestId('duress-kind-wipe').check();
+      await bob.getByTestId('duress-password').fill(WIPE_PASSWORD);
+      await bob.getByTestId('duress-password2').fill(WIPE_PASSWORD);
+      await bob.getByTestId('duress-add').click();
+      await bob.getByTestId('duress-entry').filter({ hasText: 'Delete chats' }).waitFor({ timeout: 60_000 });
+      await bob.keyboard.press('Escape');
+      await lock(bob);
+
+      await unlock(bob, WIPE_PASSWORD);
+      assert.equal(await shownAccountId(bob), b.id, 'the account opens as usual');
+      await bob.locator('.net-dot.online').waitFor({ timeout: NET });
+      assert.equal(await convoRow(bob, a.id).count(), 0, 'the chat with alice is gone');
+      await bob.locator('.convo-row', { hasText: 'Web Group' }).click();
+      await title(bob, 'Web Group').waitFor();
+      assert.equal(await message(bob, 'Hello group').count(), 0, 'the group is emptied');
+      await openSecurity(bob);
+      await bob.getByTestId('duress-passwords').getByText('No duress passwords.').waitFor();
+      await bob.keyboard.press('Escape');
+
+      // the account works on: alice writes again and only that message is there
+      await convoRow(alice, b.id).click();
+      await sendText(alice, 'Are you still there?');
+      await convoRow(bob, a.id).click({ timeout: NET });
+      await message(bob, 'Are you still there?').waitFor({ timeout: NET });
+      assert.equal(await message(bob, 'Hello Bob, from the browser').count(), 0);
+      assert.equal(await message(bob, 'Hi Alice!').count(), 0);
+
+      // and nothing old comes back from the network: signing in again gets only the new message
+      const again = await openBrowser('bob-restored');
+      await again.getByRole('button', { name: 'I have an account' }).click();
+      await again.getByTestId('recovery-input').fill(b.mnemonic);
+      await again.getByRole('button', { name: 'Continue' }).click();
+      await again.getByTestId('password').fill(PASSWORD);
+      await again.getByTestId('password2').fill(PASSWORD);
+      await again.getByRole('button', { name: 'Sign in' }).click();
+      await again.locator('.sidebar').waitFor();
+      await again.locator('.banner.info').waitFor({ state: 'hidden', timeout: NET });
+      await convoRow(again, a.id).click({ timeout: NET });
+      await message(again, 'Are you still there?').waitFor({ timeout: NET });
+      assert.equal(await message(again, 'Hello Bob, from the browser').count(), 0, 'deleted from the swarm');
+      assert.equal(await message(again, 'Hi Alice!').count(), 0, 'our own synced copies too');
+
+      // the duress password now simply opens the account
+      await lock(bob);
+      await unlock(bob, WIPE_PASSWORD);
+      await convoRow(bob, a.id).click();
+      await message(bob, 'Are you still there?').waitFor();
     });
 
     await screenshots('final');

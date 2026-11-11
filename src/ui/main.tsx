@@ -8,8 +8,20 @@ import type { SessionClient } from '../client/client';
 import { Welcome, Unlock } from './onboarding';
 import { App, lockAndReload } from './app';
 import { Spinner } from './components';
+import { applySystemTheme, onSystemThemeChange } from './theme';
 
-type Stage = { kind: 'boot' } | { kind: 'error'; message: string } | { kind: 'welcome' } | { kind: 'unlock' } | { kind: 'app'; client: SessionClient };
+type Stage =
+  | { kind: 'boot' }
+  | { kind: 'error'; message: string }
+  | { kind: 'welcome' }
+  | { kind: 'add' }
+  | { kind: 'unlock' }
+  | { kind: 'app'; client: SessionClient };
+
+/** set by "Add Account" in the app, which locks the account and reloads */
+const ADD_ACCOUNT_HASH = '#add-account';
+
+applySystemTheme();
 
 function Root() {
   const [stage, setStage] = useState<Stage>({ kind: 'boot' });
@@ -21,12 +33,17 @@ function Root() {
         if (!('indexedDB' in window)) throw new Error('This browser does not support IndexedDB.');
         await sodiumReady();
         const exists = await Vault.exists(new IdbBackend());
-        setStage(exists ? { kind: 'unlock' } : { kind: 'welcome' });
+        const adding = location.hash === ADD_ACCOUNT_HASH;
+        if (adding) history.replaceState(null, '', location.pathname + location.search);
+        setStage(!exists ? { kind: 'welcome' } : adding ? { kind: 'add' } : { kind: 'unlock' });
       } catch (e) {
         setStage({ kind: 'error', message: (e as Error).message });
       }
     })();
   }, []);
+
+  // until an account is open, the screens follow the system's light or dark mode
+  useEffect(() => (stage.kind === 'app' ? undefined : onSystemThemeChange(applySystemTheme)), [stage.kind]);
 
   const ready = (client: SessionClient) => {
     client.start();
@@ -54,10 +71,13 @@ function Root() {
       );
     case 'welcome':
       return <Welcome onReady={ready} />;
+    case 'add':
+      return <Welcome adding onReady={ready} onCancel={() => setStage({ kind: 'unlock' })} />;
     case 'unlock':
       return (
         <Unlock
           onReady={ready}
+          onAddAccount={() => setStage({ kind: 'add' })}
           onReset={async () => {
             await new IdbBackend().destroy();
             location.reload();
@@ -65,7 +85,7 @@ function Root() {
         />
       );
     case 'app':
-      return <App client={stage.client} onLock={() => lockAndReload(stage.client)} />;
+      return <App client={stage.client} onLock={() => lockAndReload(stage.client)} onAddAccount={() => lockAndReload(stage.client, ADD_ACCOUNT_HASH)} />;
   }
 }
 

@@ -21,7 +21,7 @@ export function Avatar(props: { client: SessionClient; id: string; size?: number
       {url ? (
         <img src={url} alt="" draggable={false} />
       ) : (
-        <span class="avatar-fallback" style={{ background: isNts ? '#00f782' : avatarColor(id) }}>
+        <span class="avatar-fallback" style={{ background: isNts ? 'var(--accent)' : avatarColor(id) }}>
           {isNts ? <StickyNote size={Math.round(size * 0.5)} /> : label}
         </span>
       )}

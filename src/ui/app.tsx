@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useState } from 'preact/hooks';
 import type { SessionClient } from '../client/client';
 import type { Conversation } from '../client/types';
 import { Avatar, ContextMenu, DialogHost, Modal, Toasts, confirmDialog, toast, type MenuItem } from './components';
@@ -10,13 +10,28 @@ import { previewText } from './systemText';
 import { t } from './strings';
 import { formatTime, isGroup } from './util';
 import { ArrowLeft, EyeOff, MessageSquarePlus, MessageSquareWarning, Pin, Plus, Timer, Users } from './icons';
+import { applyTheme, onSystemThemeChange, themeForSystem } from './theme';
 
 type DialogState = null | 'new' | 'group' | 'settings' | 'name';
 type MenuState = { x: number; y: number; items: Array<MenuItem> } | null;
 
-export function App(props: { client: SessionClient; onLock: () => void }) {
+export function App(props: { client: SessionClient; onLock: () => void; onAddAccount: () => void }) {
   const { client } = props;
   useClient(client);
+  const { theme, primaryColor, followSystemTheme } = client.settings;
+
+  useLayoutEffect(() => applyTheme(theme, primaryColor), [theme, primaryColor]);
+
+  // "Auto Dark Mode": the dark or light variant of the theme, following the system (session-desktop)
+  useEffect(() => {
+    if (!followSystemTheme) return;
+    const check = () => {
+      const t = themeForSystem(client.settings.theme);
+      if (t !== client.settings.theme) client.updateSettings({ theme: t });
+    };
+    check();
+    return onSystemThemeChange(check);
+  }, [client, followSystemTheme]);
   const [openId, setOpenId] = useState<string | null>(null);
   // 'requests' is session-desktop's "Message Requests" overlay of the left pane
   const [tab, setTab] = useState<'chats' | 'requests'>('chats');
@@ -225,6 +240,7 @@ export function App(props: { client: SessionClient; onLock: () => void }) {
           client={client}
           onClose={() => setDialog(null)}
           onLock={props.onLock}
+          onAddAccount={props.onAddAccount}
           onOpen={id => {
             setDialog(null);
             setTab('chats');
@@ -352,9 +368,11 @@ function DisplayNameDialog(props: { client: SessionClient; onClose: () => void }
   );
 }
 
-export function lockAndReload(client: SessionClient) {
+/** Locks the account and reloads (nothing of it stays in memory); `hash` says what to show next. */
+export function lockAndReload(client: SessionClient, hash?: string) {
   void client.lock().finally(() => {
     revokeAllObjectUrls();
+    if (hash) history.replaceState(null, '', hash);
     location.reload();
   });
 }

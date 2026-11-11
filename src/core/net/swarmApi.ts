@@ -1,5 +1,5 @@
 // Storage server RPC request builders (signatures as in session-desktop snodeSignatures.ts).
-import { toBase64, toHex, utf8 } from '../bytes';
+import { fromBase64, fromHex, toBase64, toHex, utf8 } from '../bytes';
 import type { Identity } from '../keys';
 import { sodium } from '../sodium';
 
@@ -99,6 +99,59 @@ export function deleteHashesRequest(id: Identity, hashes: Array<string>) {
       messages: hashes,
     },
   };
+}
+
+/**
+ * Deletes the messages in one namespace of our swarm that were stored before `before` (storage
+ * server delete_before). Signed: "delete_before" || namespace (empty for 0) || before.
+ */
+export function deleteBeforeRequest(id: Identity, namespace: number, before: number) {
+  return {
+    method: 'delete_before',
+    params: {
+      pubkey: id.sessionId,
+      pubkey_ed25519: toHex(id.edPk),
+      signature: signRequest(id, `delete_before${namespace === 0 ? '' : namespace}${before}`),
+      before,
+      namespace,
+    },
+  };
+}
+
+/**
+ * Checks what the swarm members answered to a deletion (like session-desktop forceNetworkDeletion
+ * does for delete_all): each one signs (our Account ID || `signed` || the hashes it deleted, sorted),
+ * where `signed` is the request's timestamp (delete_all) or its `before` (delete_before).
+ */
+export function checkSwarmDeletion(sessionId: string, signed: number, body: unknown): { confirmed: number; failed: number; deleted: number } {
+  const out = { confirmed: 0, failed: 0, deleted: 0 };
+  const swarm = (body as { swarm?: unknown } | null | undefined)?.swarm;
+  if (!swarm || typeof swarm !== 'object') return out;
+  const all = new Set<string>();
+  for (const [node, value] of Object.entries(swarm as Record<string, unknown>)) {
+    const r = value as { failed?: boolean; deleted?: unknown; signature?: unknown } | null;
+    if (!r || r.failed || typeof r.signature !== 'string' || !/^[0-9a-f]{64}$/i.test(node)) {
+      out.failed++;
+      continue;
+    }
+    // one namespace: a list of hashes; all namespaces: { namespace: hashes }
+    const deleted = Array.isArray(r.deleted) ? r.deleted : r.deleted && typeof r.deleted === 'object' ? Object.values(r.deleted).flat() : [];
+    const hashes = deleted.filter((h): h is string => typeof h === 'string').sort();
+    let valid = false;
+    try {
+      valid = sodium().crypto_sign_verify_detached(fromBase64(r.signature), utf8(`${sessionId}${signed}${hashes.join('')}`), fromHex(node));
+    } catch {
+      valid = false;
+    }
+    if (!valid) {
+      out.failed++;
+      continue;
+    }
+    out.confirmed++;
+    for (const h of hashes) all.add(h);
+  }
+  out.deleted = all.size;
+  return out;
 }
 
 /** Shorten (or extend) the expiry of messages in our own swarm ("expire" RPC). */

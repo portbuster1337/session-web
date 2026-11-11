@@ -4,6 +4,7 @@ import { identityFromSeed } from '../core/keys';
 import { Vault, WrongPasswordError } from '../core/vault';
 import { IdbBackend } from '../client/idb';
 import { SessionClient } from '../client/client';
+import { openAccount } from '../client/accounts';
 import { RelayTransport } from '../core/net/relayTransport';
 import { Spinner, passwordStrength, Confirm } from './components';
 import { copyText } from './util';
@@ -22,7 +23,8 @@ function Brand() {
   );
 }
 
-export function Welcome(props: Props) {
+/** `adding`: another account for this browser, with its own app password */
+export function Welcome(props: Props & { adding?: boolean; onCancel?: () => void }) {
   const [mode, setMode] = useState<'start' | 'create' | 'restore' | 'name' | 'password'>('start');
   const [mnemonic, setMnemonic] = useState('');
   const [restoring, setRestoring] = useState(false);
@@ -83,12 +85,13 @@ export function Welcome(props: Props) {
     return (
       <SetPassword
         restoring={restoring}
+        adding={!!props.adding}
         onBack={() => setMode(restoring ? 'restore' : 'name')}
         onDone={async password => {
           await yieldToUi();
           const backend = new IdbBackend();
-          if (await Vault.exists(backend)) await backend.destroy();
-          const vault = await Vault.create(backend, password);
+          // every account in this browser is opened by its own password
+          const vault = (await Vault.exists(backend)) ? await Vault.addAccount(backend, password) : await Vault.create(backend, password);
           const seed = seedFromMnemonic(mnemonic);
           const client = await SessionClient.createAccount(
             vault,
@@ -101,6 +104,37 @@ export function Welcome(props: Props) {
           props.onReady(client);
         }}
       />
+    );
+  }
+  if (props.adding) {
+    return (
+      <div class="onboarding">
+        <div class="card">
+          <Brand />
+          <h2>Add an account</h2>
+          <p class="muted">
+            Create a new account or sign in to one you already have. It gets its own app password: unlocking Session Web with that password opens this
+            account.
+          </p>
+          <div class="stack">
+            <button
+              class="btn primary big"
+              onClick={() => {
+                setMnemonic(generateMnemonic());
+                setMode('create');
+              }}
+            >
+              Create account
+            </button>
+            <button class="btn outline big" onClick={() => setMode('restore')}>
+              I have an account
+            </button>
+            <button class="btn ghost" onClick={props.onCancel} data-testid="add-account-cancel">
+              Back
+            </button>
+          </div>
+        </div>
+      </div>
     );
   }
   return (
@@ -245,7 +279,7 @@ function EnterRecovery(props: { onBack: () => void; onNext: (m: string) => void 
   );
 }
 
-function SetPassword(props: { restoring: boolean; onBack: () => void; onDone: (pw: string) => Promise<void> }) {
+function SetPassword(props: { restoring: boolean; adding: boolean; onBack: () => void; onDone: (pw: string) => Promise<void> }) {
   const [pw, setPw] = useState('');
   const [pw2, setPw2] = useState('');
   const [busy, setBusy] = useState(false);
@@ -261,6 +295,7 @@ function SetPassword(props: { restoring: boolean; onBack: () => void; onDone: (p
           Everything Session Web keeps in this browser — your keys, messages, contacts and media — is encrypted with a key derived from this password (Argon2id).
           You will need it every time you open Session Web. It cannot be recovered: if you forget it, sign in again with your recovery password.
         </p>
+        {props.adding && <p class="muted small">Each account in this browser has its own app password. Choose one that you do not use for another account here.</p>}
         <form
           onSubmit={async e => {
             e.preventDefault();
@@ -305,7 +340,7 @@ function SetPassword(props: { restoring: boolean; onBack: () => void; onDone: (p
   );
 }
 
-export function Unlock(props: Props & { onReset: () => void }) {
+export function Unlock(props: Props & { onReset: () => void; onAddAccount: () => void }) {
   const [pw, setPw] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -329,7 +364,8 @@ export function Unlock(props: Props & { onReset: () => void }) {
             try {
               const vault = await Vault.unlock(new IdbBackend(), pw);
               setPw('');
-              const client = await SessionClient.load(vault, new RelayTransport(''), clientHooks());
+              // the account this password belongs to
+              const client = await openAccount(vault, new RelayTransport(''), clientHooks());
               props.onReady(client);
             } catch (err) {
               setError(err instanceof WrongPasswordError ? 'Incorrect password' : (err as Error).message);
@@ -349,14 +385,19 @@ export function Unlock(props: Props & { onReset: () => void }) {
             )}
           </button>
         </form>
-        <button class="link-btn" onClick={() => setConfirmReset(true)}>
-          Forgot your password?
-        </button>
+        <div class="unlock-links">
+          <button class="link-btn" onClick={props.onAddAccount} data-testid="add-account">
+            Add account
+          </button>
+          <button class="link-btn" onClick={() => setConfirmReset(true)}>
+            Forgot your password?
+          </button>
+        </div>
       </div>
       {confirmReset && (
         <Confirm
-          title="Remove account from this browser?"
-          text="This permanently deletes the encrypted data stored by Session Web in this browser. Your account itself is not deleted: you can sign in again with your recovery password, and your recent messages will be restored from the network."
+          title="Remove everything from this browser?"
+          text="This permanently deletes all encrypted data that Session Web stores in this browser, for every account in it. The accounts themselves are not deleted: sign in again with a recovery password and your recent messages are restored from the network. To sign in to one account again without removing anything, use Add account instead."
           confirm="Remove from this browser"
           danger
           onConfirm={props.onReset}

@@ -20,6 +20,7 @@ import {
   KeyRound,
   Lock,
   MessageSquareWarning,
+  Palette,
   Pencil,
   Route,
   Shield,
@@ -35,8 +36,10 @@ import {
   Users,
 } from './icons';
 import { copyText, isGroup } from './util';
-import { IdbBackend } from '../client/idb';
 import { requestNotificationPermission } from './platform';
+import { removeAccountFromBrowser } from '../client/accounts';
+import { AppearanceTab } from './appearance';
+import { DuressSection } from './security';
 
 // ------------------------------------------------------------------------------------ new chat
 
@@ -664,12 +667,13 @@ export function ConversationSettings(props: { client: SessionClient; convoId: st
 
 // ------------------------------------------------------------------------------------ settings
 
-type Tab = 'profile' | 'privacy' | 'notifications' | 'security' | 'network';
+type Tab = 'profile' | 'privacy' | 'notifications' | 'appearance' | 'security' | 'network';
 
 export function SettingsDialog(props: {
   client: SessionClient;
   onClose: () => void;
   onLock: () => void;
+  onAddAccount: () => void;
   onOpen: (id: string) => void;
   onRequests: () => void;
 }) {
@@ -680,6 +684,7 @@ export function SettingsDialog(props: {
     { id: 'profile', label: 'Profile', icon: <UserRound size={18} /> },
     { id: 'privacy', label: 'Privacy', icon: <Shield size={18} /> },
     { id: 'notifications', label: 'Notifications', icon: <Bell size={18} /> },
+    { id: 'appearance', label: tStripped('sessionAppearance'), icon: <Palette size={18} /> },
     { id: 'security', label: 'Security', icon: <Lock size={18} /> },
     { id: 'network', label: 'Network', icon: <Globe size={18} /> },
   ];
@@ -698,6 +703,19 @@ export function SettingsDialog(props: {
           <button onClick={() => props.onOpen(client.sessionId)}>
             <StickyNote size={18} /> Note to Self
           </button>
+          <button
+            data-testid="add-account-settings-menu-item"
+            onClick={() =>
+              confirmDialog({
+                title: 'Add Account',
+                text: 'Session Web locks this account first. The new account gets its own app password: to switch between your accounts, lock Session Web and unlock it with the password of the other one.',
+                confirm: 'Continue',
+                onConfirm: props.onAddAccount,
+              })
+            }
+          >
+            <UserPlus size={18} /> Add Account
+          </button>
           <button class="lock" onClick={props.onLock}>
             <Lock size={18} /> Lock now
           </button>
@@ -706,6 +724,7 @@ export function SettingsDialog(props: {
           {tab === 'profile' && <ProfileTab client={client} />}
           {tab === 'privacy' && <PrivacyTab client={client} />}
           {tab === 'notifications' && <NotificationsTab client={client} />}
+          {tab === 'appearance' && <AppearanceTab client={client} />}
           {tab === 'security' && <SecurityTab client={client} onLock={props.onLock} />}
           {tab === 'network' && <NetworkTab client={client} />}
         </div>
@@ -922,7 +941,12 @@ function SecurityTab(props: { client: SessionClient; onLock: () => void }) {
         <button class="btn ghost with-icon" onClick={props.onLock}>
           <Lock size={16} /> Lock now
         </button>
+        <p class="muted small">
+          Every account in this browser has its own app password. To switch to another one, lock Session Web and unlock it with that account's password
+          (Settings → Add Account adds one).
+        </p>
       </section>
+      <DuressSection client={client} />
       <section class="settings-section" data-testid="blocked-contacts">
         <h3 class="with-icon">
           <UserRoundX size={18} /> Blocked Contacts
@@ -940,7 +964,10 @@ function SecurityTab(props: { client: SessionClient; onLock: () => void }) {
       </section>
       <section class="settings-section">
         <h3 class="danger-text">Remove account from this browser</h3>
-        <p class="muted small">Deletes all encrypted data stored by Session Web here. Your account keeps working on your other devices.</p>
+        <p class="muted small">
+          Deletes this account's encrypted data stored here (keys, messages, media, duress passwords). The account keeps working on your other devices, and
+          other accounts in this browser are not affected.
+        </p>
         <button class="btn danger with-icon" onClick={() => setConfirmWipe(true)}>
           <Trash2 size={16} /> Remove from this browser
         </button>
@@ -994,13 +1021,12 @@ function SecurityTab(props: { client: SessionClient; onLock: () => void }) {
       {confirmWipe && (
         <Confirm
           title="Remove from this browser?"
-          text="All local data (keys, messages, media) is deleted. Make sure you have your recovery password."
+          text="All local data of this account (keys, messages, media) is deleted. Make sure you have your recovery password."
           confirm="Remove"
           danger
           onClose={() => setConfirmWipe(false)}
           onConfirm={async () => {
-            await client.lock();
-            await new IdbBackend().destroy();
+            await removeAccountFromBrowser(client).catch(e => toast((e as Error).message, 'error'));
             location.reload();
           }}
         />

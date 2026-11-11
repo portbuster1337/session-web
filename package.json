@@ -11,7 +11,8 @@
     "test": "node --import tsx --test test/unit/*.test.ts",
     "test:network": "node --import tsx --test --test-timeout=600000 test/network/*.test.ts",
     "e2e": "node --import tsx --test --test-timeout=1800000 test/e2e/browser.test.ts",
-    "test:interop": "node --import tsx --test test/interop/*.test.ts"
+    "test:interop": "node --import tsx --test test/interop/*.test.ts",
+    "site:publish": "sh scripts/publish-site.sh"
   },
   "license": "GPL-3.0",
   "type": "module",
@@ -32,5 +33,10 @@
     "typescript": "^5.9.3",
     "vite": "^8.3.7"
   },
-  "private": true
+  "private": true,
+  "homepage": "https://portbuster.codeberg.page/session-web/",
+  "repository": {
+    "type": "git",
+    "url": "https://codeberg.org/portbuster/session-web.git"
+  }
 }

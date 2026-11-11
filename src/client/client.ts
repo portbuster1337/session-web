@@ -56,7 +56,19 @@ import {
   uploadToFileServer,
 } from '../core/net/fileServer';
 import { Network, type NetLog, type NetState } from '../core/net/network';
-import { NS, TTL, deleteHashesRequest, expireRequest, maxSizeMap, retrieveRequest, storeOwnRequest, storeRequest, type RetrievedMessage } from '../core/net/swarmApi';
+import {
+  NS,
+  TTL,
+  checkSwarmDeletion,
+  deleteBeforeRequest,
+  deleteHashesRequest,
+  expireRequest,
+  maxSizeMap,
+  retrieveRequest,
+  storeOwnRequest,
+  storeRequest,
+  type RetrievedMessage,
+} from '../core/net/swarmApi';
 import type { Snode, Transport } from '../core/net/types';
 import * as M from './messages';
 import { GroupManager, type GroupState } from './groups';
@@ -79,7 +91,23 @@ export type ClientHooks = {
   isVisible?: () => boolean;
 };
 
-type PollState = { lastHashes: Record<string, string>; seen: Array<[string, number]> };
+type PollState = {
+  lastHashes: Record<string, string>;
+  seen: Array<[string, number]>;
+  /** messages sent before this (network time) stay deleted (duress "delete chats"); dropped once none can be left in any swarm */
+  ignoreBefore?: number;
+  /** when the chats were deleted, by the local clock: turned into network time once the clock offset is known */
+  wipedAt?: number;
+  /** the messages in our swarm still have to be deleted (duress "delete chats"): attempts left while nodes fail */
+  deleteSwarm?: number;
+};
+
+/** The vault space holds no account (its password outlived the account it belonged to). */
+export class NoAccountError extends Error {
+  constructor() {
+    super('No account in this vault');
+  }
+}
 type ConfigState = {
   /** libsession ConfigBase state of the four user configs (session-desktop config dumps) */
   dumps?: Partial<Record<number, ConfigDump>>;
@@ -150,7 +178,8 @@ export class SessionClient {
   private flushing: Promise<void> | null = null;
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
   private tickTimer: ReturnType<typeof setInterval> | null = null;
-  private stopped = false;
+  /** until start(): a client that is not started never touches the network on its own */
+  private stopped = true;
   private pollNodeIdx = 0;
   private consecutiveFailures = 0;
   private downloads = new Map<string, Promise<void>>();
@@ -158,7 +187,7 @@ export class SessionClient {
   private pollingNow: Promise<void> | null = null;
 
   private constructor(
-    private readonly vault: Vault,
+    readonly vault: Vault,
     transport: Transport,
     account: AccountRecord,
     private readonly hooks: ClientHooks
@@ -201,7 +230,7 @@ export class SessionClient {
 
   static async load(vault: Vault, transport: Transport, hooks: ClientHooks = {}): Promise<SessionClient> {
     const account = await vault.getJSON<AccountRecord>('account');
-    if (!account) throw new Error('No account in this vault');
+    if (!account) throw new NoAccountError();
     const c = new SessionClient(vault, transport, account, hooks);
     await c.loadState();
     return c;
@@ -310,6 +339,7 @@ export class SessionClient {
     this.dirty.clear();
     this.flushing = (async () => {
       const entries: Array<[string, unknown]> = [];
+      const gone: Array<string> = [];
       for (const k of keys) {
         if (k === 'account') entries.push(['account', this.account]);
         else if (k === 'settings') entries.push(['settings', this.settings]);
@@ -320,10 +350,15 @@ export class SessionClient {
           entries.push(['poll', this.poll]);
         } else if (k === 'configs') entries.push(['configs', this.exportConfigs()]);
         else if (k === 'groups') entries.push(['groups', this.groups.export()]);
-        else if (k.startsWith('msgs:')) entries.push([k, this.messages.get(k.slice(5)) ?? []]);
+        else if (k.startsWith('msgs:')) {
+          const id = k.slice(5);
+          if (this.convos.has(id)) entries.push([k, this.messages.get(id) ?? []]);
+          else gone.push(k);
+        }
       }
       try {
         await this.vault.putManyJSON(entries);
+        if (gone.length) await this.vault.deleteMany(gone);
       } catch (e) {
         this.log('error', `failed to persist state: ${(e as Error).message}`);
         for (const k of keys) this.dirty.add(k);
@@ -732,6 +767,17 @@ export class SessionClient {
     let more = false;
     this.pollingNow = (async () => {
       await this.net.syncTime();
+      if (this.poll.wipedAt) {
+        // senders stamp their messages with network time: the moment of the wipe in network time
+        this.poll.ignoreBefore = this.poll.wipedAt - (Date.now() - this.net.now());
+        delete this.poll.wipedAt;
+        this.markDirty('poll');
+      }
+      if (this.poll.deleteSwarm) await this.deleteSwarmMessages().catch(e => this.log('warn', `could not delete the messages in our swarm: ${(e as Error).message}`));
+      if (this.poll.ignoreBefore && Date.now() > this.poll.ignoreBefore + TTL.CONTENT + 86400_000) {
+        delete this.poll.ignoreBefore;
+        this.markDirty('poll');
+      }
       const swarm = await this.net.getSwarm(this.sessionId);
       const preferred = swarm[this.pollNodeIdx++ % swarm.length];
       const sizes = maxSizeMap(USER_NAMESPACES);
@@ -1196,6 +1242,8 @@ export class SessionClient {
       this.log('debug', `could not decode message: ${(e as Error).message}`);
       return;
     }
+    // deleted chats stay deleted, even if a service node still had some of their messages
+    if (d.envelopeTimestamp < this.ignoreBefore) return;
     try {
       await this.handleContent(d, m);
     } catch (e) {
@@ -2312,6 +2360,194 @@ export class SessionClient {
   }
 
   // ===================================================================== account
+
+  // ===================================================================== duress, accounts in one browser
+
+  /** @internal messages sent before this are ignored (after a duress "delete chats") */
+  get ignoreBefore(): number {
+    return this.poll.ignoreBefore ?? 0;
+  }
+
+  /**
+   * Duress "delete chats": every chat is deleted here like "Delete Conversation" (1:1 chats, message
+   * requests and Note to Self are hidden, which syncs to our other devices; groups are emptied), and
+   * the next poll deletes all messages in our swarm, so they cannot come back to any device.
+   */
+  async wipeAllChats(): Promise<void> {
+    for (const c of [...this.convos.values()]) {
+      this.clearMessagesLocal(c.id);
+      c.draft = undefined;
+      c.markedUnread = false;
+      if (!isGroupId(c.id)) c.hidden = true;
+      this.touchConvo(c);
+    }
+    this.typing.clear();
+    this.poll.wipedAt = Date.now();
+    this.poll.ignoreBefore = this.net.now();
+    this.poll.deleteSwarm = 5;
+    this.markDirty('poll');
+    this.emit();
+    await this.flush();
+  }
+
+  /**
+   * Deletes the messages in namespace 0 of our swarm (to us, and our synced copies; not the configs)
+   * from before the wipe. Messages that arrived after it are kept, however late this runs.
+   */
+  private async deleteSwarmMessages(): Promise<void> {
+    const before = this.poll.ignoreBefore ?? this.net.now();
+    const { results } = await this.net.swarmBatch(this.sessionId, () => [deleteBeforeRequest(this.id, NS.Default, before)]);
+    const r = results[0];
+    if (r?.code !== 200) throw new Error(`delete_before returned ${r?.code}`);
+    const check = checkSwarmDeletion(this.sessionId, before, r.body);
+    if (!check.confirmed) throw new Error('no service node confirmed the deletion');
+    if (check.failed && (this.poll.deleteSwarm ?? 0) > 1) {
+      // the nodes that missed it would still hand out the messages: again with the next poll
+      this.poll.deleteSwarm = (this.poll.deleteSwarm ?? 1) - 1;
+      this.markDirty('poll');
+      this.log('warn', `${check.failed} service node(s) did not confirm the deletion, trying again`);
+      return;
+    }
+    delete this.poll.deleteSwarm;
+    this.markDirty('poll');
+    this.log('info', `deleted ${check.deleted} message(s) from our swarm`);
+  }
+
+  /** @internal every vault record this account can have (to remove it from this browser) */
+  recordKeys(): Array<string> {
+    const keys = new Set(['account', 'settings', 'convos', 'net', 'poll', 'configs', 'groups', 'avatar:me']);
+    for (const id of new Set([...this.convos.keys(), ...this.messages.keys()])) {
+      keys.add(`msgs:${id}`);
+      keys.add(`avatar:${id}`);
+    }
+    for (const msgs of this.messages.values()) for (const m of msgs) for (const a of m.attachments) keys.add(`att:${a.id}`);
+    return [...keys];
+  }
+
+  /** @internal forgets this client without writing anything more (its records were deleted) */
+  discard() {
+    this.stopped = true;
+    for (const t of [this.pollTimer, this.flushTimer, this.pushTimer, this.configSyncTimer]) if (t) clearTimeout(t);
+    if (this.tickTimer) clearInterval(this.tickTimer);
+    this.dirty.clear();
+    this.vault.lock();
+    this.id.seed.fill(0);
+    this.id.edSk.fill(0);
+    this.id.xSk.fill(0);
+  }
+
+  // Chats that only exist in this browser: the made-up chats of a duress decoy account. They are
+  // stored exactly like received and sent ones; nothing is sent to anyone.
+
+  /** @internal a contact with a new random Account ID */
+  addLocalContact(name: string): string {
+    const trimmed = name.trim();
+    if (!trimmed) throw new Error('Enter a name');
+    const other = identityFromSeed(randomBytes(32));
+    other.seed.fill(0);
+    other.edSk.fill(0);
+    other.xSk.fill(0);
+    const now = Date.now();
+    const c = this.getOrCreateConvo(other.sessionId);
+    Object.assign(c, {
+      name: new TextDecoder().decode(utf8Truncate(trimmed, 100)),
+      profileUpdatedAt: Math.floor(now / 1000),
+      approved: true,
+      approvedMe: true,
+      active: true,
+      lastActivity: now,
+      lastReadTs: now,
+    } satisfies Partial<Conversation>);
+    this.touchConvo(c);
+    this.emit();
+    return c.id;
+  }
+
+  /** @internal */
+  renameLocalContact(convoId: string, name: string) {
+    const c = this.convos.get(convoId);
+    const trimmed = name.trim();
+    if (!c || !trimmed) return;
+    c.name = new TextDecoder().decode(utf8Truncate(trimmed, 100));
+    c.profileUpdatedAt = Math.max(c.profileUpdatedAt, Math.floor(Date.now() / 1000));
+    this.touchConvo(c);
+    this.emit();
+  }
+
+  /** @internal a message as if it had been sent or received at `sentAt` */
+  addLocalMessage(convoId: string, m: { outgoing: boolean; body: string; sentAt: number }): Message {
+    const c = this.convos.get(convoId);
+    if (!c || !isSessionId(convoId)) throw new Error('Unknown conversation');
+    const body = m.body.trim();
+    if (!body) throw new Error('Nothing to add');
+    if (body.length > 2000) throw new Error('Messages are limited to 2000 characters');
+    const sentAt = Math.floor(Math.min(m.sentAt, Date.now()));
+    const jitter = new DataView(randomBytes(2).buffer).getUint16(0) % 2500;
+    const msg: Message = {
+      id: uuid(),
+      convoId,
+      author: m.outgoing ? this.sessionId : convoId,
+      outgoing: m.outgoing,
+      sentAt,
+      receivedAt: m.outgoing ? sentAt : sentAt + 400 + jitter,
+      kind: 'visible',
+      body,
+      attachments: [],
+      status: m.outgoing ? 'sent' : undefined,
+      // like the storage server's message hashes (unpadded base64 of 32 bytes)
+      hash: toBase64(randomBytes(32)).replace(/=+$/, ''),
+    };
+    this.insertMessage(msg);
+    this.refreshLocalConvo(c);
+    this.emit();
+    return msg;
+  }
+
+  /** @internal removes a message entirely */
+  removeMessage(messageId: string) {
+    const msg = this.findMessageById(messageId);
+    if (!msg) return;
+    for (const a of msg.attachments) void this.vault.delete(`att:${a.id}`).catch(() => undefined);
+    this.messages.set(msg.convoId, (this.messages.get(msg.convoId) ?? []).filter(m => m.id !== messageId));
+    this.touchMessages(msg.convoId);
+    const c = this.convos.get(msg.convoId);
+    if (c) this.refreshLocalConvo(c);
+    this.emit();
+  }
+
+  /** @internal removes a 1:1 conversation and the contact entirely */
+  forgetConversation(convoId: string) {
+    if (!isSessionId(convoId) || convoId === this.sessionId || !this.convos.has(convoId)) return;
+    for (const m of this.messages.get(convoId) ?? []) for (const a of m.attachments) void this.vault.delete(`att:${a.id}`).catch(() => undefined);
+    this.convos.delete(convoId);
+    this.messages.delete(convoId);
+    this.touchMessages(convoId);
+    this.markDirty('convos');
+    void this.vault.delete(`avatar:${convoId}`).catch(() => undefined);
+    this.withConfig(() => {
+      const a = contactsErase(this.userConfigs[3], convoId);
+      const b = volatileErase1o1(this.userConfigs[4], convoId);
+      return a || b;
+    });
+    this.emit();
+  }
+
+  private refreshLocalConvo(c: Conversation) {
+    const msgs = this.messages.get(c.id) ?? [];
+    if (msgs.length) {
+      const first = msgs[0].sentAt;
+      const last = msgs[msgs.length - 1].sentAt;
+      c.createdAt = Math.min(c.createdAt, first);
+      c.lastActivity = last;
+      c.lastReadTs = Math.max(c.lastReadTs, last);
+      const lastIn = [...msgs].reverse().find(m => !m.outgoing);
+      if (lastIn) c.profileUpdatedAt = Math.max(c.profileUpdatedAt, Math.floor(lastIn.sentAt / 1000));
+    }
+    c.unread = 0;
+    c.active = true;
+    c.hidden = false;
+    this.touchConvo(c);
+  }
 
   async changePassword(current: string, next: string) {
     if (!(await this.vault.checkPassword(current))) throw new Error('Current password is incorrect');

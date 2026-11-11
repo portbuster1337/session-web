@@ -1,5 +1,7 @@
 # Session Web
 
+<https://portbuster.codeberg.page/session-web/>
+
 A privacy-focused web client for the [Session](https://getsession.org) messenger. It speaks the
 Session protocol itself, entirely in the browser, and works with the official apps: 1:1 chats and
 message requests, groups, photos, videos, voice messages and files, profile pictures, reactions,
@@ -30,12 +32,35 @@ checked byte for byte against libsession.
   service node list is refreshed from 3 random service nodes that must agree (seed nodes are only
   the fallback).
 - **Encrypted at rest.** Everything stored in the browser goes into one IndexedDB vault. Records are
-  XChaCha20-Poly1305 encrypted under a master key, which is wrapped with a key derived from your app
-  password (Argon2id, 128 MiB). Record names are keyed hashes and sizes are padded. There is nothing
-  in localStorage, no cookies, no caches and no service worker.
+  XChaCha20-Poly1305 encrypted under a master key per account. The key is stored in a record whose
+  name and key are derived from the app password (Argon2id, 128 MiB), so the vault does not show
+  how many accounts or passwords it holds. Record names are keyed hashes and sizes are padded. The
+  only plaintext is the KDF salt and parameters, and when the vault was created. There is nothing in localStorage, no cookies, no
+  caches and no service worker.
 - **Strict headers.** A strict Content-Security-Policy (no third-party resources), `no-store`
   caching, no referrers and no link previews. Image EXIF data and MP4/MOV metadata are removed
   before sending. Notifications show no name or content by default.
+
+## Beyond the official apps
+
+- **Several accounts in one browser.** Each account has its own app password; unlocking with a
+  password opens its account. To switch, lock and unlock with the other password
+  (Settings → Add Account adds one).
+- **Duress passwords** (Settings → Security), for when someone forces you to unlock Session Web.
+  They are entered like the app password, and nothing on the screen shows that one was used.
+  - *Delete chats*: deletes every chat of the account in this browser and in its swarm (a signed
+    `delete_before` the moment of the wipe, so new messages are kept; the chats are also hidden in
+    the synced contacts, so the official apps on your other devices delete them too), then opens
+    the account as usual. The password then becomes a
+    normal one and the list of duress passwords is removed.
+  - *Decoy account*: opens a separate, real Session account (its own Account ID and name) with
+    chats you make up in the real account: contacts with a name and messages from both sides. They
+    are stored exactly like real chats and never sent. The decoy knows nothing about the real
+    account, and it takes on the real account's appearance.
+- **Themes** (Settings → Appearance): the four themes of Session Desktop (Classic Dark and Light,
+  Ocean Dark and Light), its seven primary colors and "Auto Dark Mode". The choice is stored
+  encrypted with the account, so before unlocking the screens follow the system's light or dark
+  mode.
 
 ## Running
 
@@ -65,7 +90,8 @@ apps, so it works in them and vice versa.
 | `src/core/configMessage.ts`, `userConfigs.ts` | the synced user configs: merge/push like libsession `ConfigBase` |
 | `src/core/attachments.ts` | attachment and profile picture encryption |
 | `src/core/net/` | onion requests, service node pool, paths, swarms, file server |
-| `src/core/vault.ts` | the encrypted local storage |
+| `src/core/vault.ts` | the encrypted local storage: accounts, passwords, duress passwords |
+| `src/client/accounts.ts` | several accounts in one browser, duress passwords, decoy accounts |
 | `src/client/` | the client: messages, requests, groups, sync, media |
 | `src/ui/` | the Preact UI |
 | `server/relay.mjs` | the zero-dependency local relay and static file server |
@@ -84,10 +110,18 @@ The interop tests run the same operations in libsession through a small C++ "ora
 (`test/oracle`). `bash test/oracle/build.sh` downloads libsession_util_nodejs v0.7.5 (the version
 Session Desktop uses), builds it and writes `/tmp/opencode/oracle` (set `WORK` / `OUT` to change).
 
-The browser test drives three Chromium profiles through the production build on the live network.
-It covers message requests, text, photos, videos and forwarding, reactions, disappearing messages,
-groups, locking (and checks that IndexedDB only holds ciphertext) and signing in on a new browser,
-where profile, contacts, groups and history come back.
+The browser test drives Chromium profiles through the production build on the live network. It
+covers message requests, text, photos, videos and forwarding, reactions, disappearing messages,
+groups, locking (and checks that IndexedDB only holds ciphertext), signing in on a new browser
+(profile, contacts, groups and history come back), themes, several accounts in one browser, and both
+kinds of duress password (including that deleted chats do not come back when signing in again).
+
+## Project page
+
+The page at <https://portbuster.codeberg.page/session-web/> is the plain HTML in `site/` (no
+scripts, no third-party resources, a strict Content Security Policy in `site/_headers`). It is
+served by [Codeberg Pages](https://docs.codeberg.org/codeberg-pages/) from the `pages` branch;
+`npm run site:publish` puts the committed `site/` there and tells Codeberg Pages to deploy it.
 
 ## License
 

@@ -1,27 +1,103 @@
-:root {
-  --bg: #161616;
+/*
+ * Themes: the four themes of Session Desktop with its colors (ts/themes/constants/colors.tsx,
+ * allThemes.ts). --accent is the primary color the user picked (set by theme.ts).
+ *   --bg      conversation background         (desktop --background-secondary-color)
+ *   --bg-2    sidebar, headers, composer      (--background-primary-color)
+ *   --panel   dialogs and cards               (--modal-background-content-color)
+ *   --panel-2 buttons, inputs, selected rows  (--background-tertiary-color)
+ */
+:root,
+:root[data-theme='classic-dark'] {
+  --bg: #000000;
   --bg-2: #1b1b1b;
-  --panel: #1f1f1f;
-  --panel-2: #262626;
-  --hover: #2b2b2b;
-  --border: #2e2e2e;
-  --text: #f5f5f5;
-  --text-2: #a7a7a7;
-  --text-3: #6f6f6f;
-  --accent: #00f782;
-  --accent-dim: #00c568;
-  --on-accent: #0a0a0a;
-  --danger: #ff4d4f;
-  --warn: #f5c242;
-  --bubble-out: #00f782;
-  --bubble-out-text: #0a0a0a;
+  --panel: #0d0d0d;
+  --panel-2: #2d2d2d;
+  --hover: #414141;
+  --border: #414141;
+  --text: #ffffff;
+  --text-2: #a1a2a1;
+  --text-3: #6d6d6d;
+  --danger: #ff3a3a;
+  --warn: #fcb159;
   --bubble-in: #2d2d2d;
+  --bubble-out-text: #1b1b1b;
+  --accent-text: var(--accent);
+  --backdrop: rgba(0, 0, 0, 0.5);
+  --shadow: 0 0 34px 0 rgba(0, 0, 0, 1);
+  color-scheme: dark;
+}
+
+:root[data-theme='classic-light'] {
+  --bg: #f9f9f9;
+  --bg-2: #ffffff;
+  --panel: #ffffff;
+  --panel-2: #f0f0f0;
+  --hover: #f0f0f0;
+  --border: #dfdfdf;
+  --text: #000000;
+  --text-2: #6d6d6d;
+  --text-3: #a1a2a1;
+  --danger: #e12d19;
+  --warn: #a64b00;
+  --bubble-in: #f0f0f0;
+  --bubble-out-text: #000000;
+  --accent-text: var(--text);
+  --backdrop: rgba(0, 0, 0, 0.2);
+  --shadow: 0 0 40px 0 rgba(0, 0, 0, 0.25);
+  color-scheme: light;
+}
+
+:root[data-theme='ocean-dark'] {
+  --bg: #252735;
+  --bg-2: #1a1c28;
+  --panel: #252735;
+  --panel-2: #2b2d40;
+  --hover: #2b2d40;
+  --border: #3d4a5d;
+  --text: #ffffff;
+  --text-2: #a6a9ce;
+  --text-3: #6d6d6d;
+  --danger: #ff3a3a;
+  --warn: #fcb159;
+  --bubble-in: #3d4a5d;
+  --bubble-out-text: #000000;
+  --accent-text: var(--accent);
+  --backdrop: rgba(0, 0, 0, 0.5);
+  --shadow: 0 0 34px 0 rgba(0, 0, 0, 1);
+  color-scheme: dark;
+}
+
+:root[data-theme='ocean-light'] {
+  --bg: #ecfafb;
+  --bg-2: #fcffff;
+  --panel: #fcffff;
+  --panel-2: #e7f3f4;
+  --hover: #e7f3f4;
+  --border: #5caacc;
+  --text: #19345d;
+  --text-2: #6a6e90;
+  --text-3: #a1a2a1;
+  --danger: #e12d19;
+  --warn: #a64b00;
+  --bubble-in: #b3edf2;
+  --bubble-out-text: #19345d;
+  --accent-text: var(--text);
+  --backdrop: rgba(0, 0, 0, 0.2);
+  --shadow: 0 0 40px 0 rgba(0, 0, 0, 0.25);
+  color-scheme: light;
+}
+
+:root {
+  --accent: #31f196;
+  --accent-dim: color-mix(in srgb, var(--accent) 82%, #000);
+  --accent-soft: color-mix(in srgb, var(--accent) 14%, transparent);
+  --accent-line: color-mix(in srgb, var(--accent) 40%, transparent);
+  --on-accent: var(--bubble-out-text);
+  --bubble-out: var(--accent);
   --radius: 14px;
-  --shadow: 0 10px 40px rgba(0, 0, 0, 0.5);
   font-family: system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
   color: var(--text);
   background: var(--bg);
-  color-scheme: dark;
 }
 
 * {
@@ -214,8 +290,8 @@ select.input {
 
 .btn.outline {
   background: transparent;
-  border-color: var(--accent);
-  color: var(--accent);
+  border-color: var(--accent-text);
+  color: var(--accent-text);
 }
 
 .btn.ghost {
@@ -330,7 +406,7 @@ select.input {
   display: grid;
   place-items: center;
   padding: 24px;
-  background: radial-gradient(circle at 50% -20%, #0f3b25 0%, var(--bg) 55%);
+  background: radial-gradient(circle at 50% -20%, color-mix(in srgb, var(--accent) 18%, var(--bg)) 0%, var(--bg) 55%);
 }
 
 .card {
@@ -405,8 +481,8 @@ select.input {
 .info-box {
   margin-top: 10px;
   padding: 10px;
-  background: #0e2a1c;
-  border: 1px solid #13492f;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-line);
   border-radius: 10px;
   font-size: 13px;
 }
@@ -544,7 +620,7 @@ select.input {
 }
 
 .net-online {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 .net-offline {
@@ -571,7 +647,7 @@ select.input {
 }
 
 .banner.info {
-  background: #0e2a1c;
+  background: var(--accent-soft);
 }
 
 .requests-row {
@@ -666,7 +742,7 @@ select.input {
 }
 
 .convo-row.unread .convo-name {
-  color: #fff;
+  color: var(--text);
 }
 
 .convo-time {
@@ -684,7 +760,7 @@ select.input {
 }
 
 .convo-snippet.typing {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 .tag {
@@ -879,7 +955,7 @@ select.input {
   font-size: 11px;
   padding: 1px 6px;
   border-radius: 6px;
-  background: #3a3216;
+  background: color-mix(in srgb, var(--warn) 16%, transparent);
   color: var(--warn);
   margin-left: 6px;
 }
@@ -895,7 +971,7 @@ select.input {
 }
 
 .role-badge.failed {
-  background: #3b1616;
+  background: color-mix(in srgb, var(--danger) 16%, transparent);
   color: var(--danger);
 }
 
@@ -1260,7 +1336,7 @@ select.input {
 }
 
 .composer-input:focus {
-  border-color: #3a3a3a;
+  border-color: var(--text-3);
 }
 
 .send-btn {
@@ -1388,7 +1464,7 @@ select.input {
 .drop-overlay {
   position: absolute;
   inset: 0;
-  background: rgba(0, 247, 130, 0.12);
+  background: var(--accent-soft);
   border: 2px dashed var(--accent);
   display: grid;
   place-items: center;
@@ -1402,7 +1478,7 @@ select.input {
 .modal-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.6);
+  background: var(--backdrop);
   display: grid;
   place-items: center;
   z-index: 50;
@@ -1472,7 +1548,7 @@ select.input {
 
 .settings-nav button.active {
   background: var(--panel-2);
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 .settings-nav .lock {
@@ -1724,8 +1800,8 @@ select.input {
 }
 
 .path-node.you {
-  background: #0e2a1c;
-  color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-text);
   font-family: inherit;
 }
 
@@ -1979,4 +2055,244 @@ select.input {
 
 .actions-section .btn {
   justify-content: flex-start;
+}
+
+/* ----------------------------------------------- unlock, appearance */
+
+.unlock-links {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.theme-list {
+  align-self: stretch;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  overflow: hidden;
+}
+
+.theme-row {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 10px 14px;
+  cursor: pointer;
+}
+
+.theme-row + .theme-row {
+  border-top: 1px solid var(--border);
+}
+
+.theme-row:hover {
+  background: var(--hover);
+}
+
+.theme-row input {
+  accent-color: var(--accent);
+  width: 18px;
+  height: 18px;
+}
+
+.theme-icon {
+  height: 48px;
+  flex-shrink: 0;
+}
+
+.theme-name {
+  font-weight: 700;
+}
+
+.color-dots {
+  align-self: stretch;
+  display: flex;
+  justify-content: space-around;
+  gap: 8px;
+  padding: 6px 0;
+}
+
+.color-dot {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  border: 2px solid transparent;
+  box-shadow: 0 0 0 2px var(--panel);
+  display: grid;
+  place-items: center;
+  color: #000;
+}
+
+.color-dot.selected {
+  box-shadow:
+    0 0 0 2px var(--panel),
+    0 0 0 4px var(--text);
+}
+
+.theme-preview {
+  align-self: stretch;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 6px 14px 14px;
+}
+
+/* ----------------------------------------------- duress passwords, decoy chats */
+
+.duress-list {
+  align-self: stretch;
+}
+
+.duress-icon {
+  width: 30px;
+  display: grid;
+  place-items: center;
+  color: var(--text-2);
+}
+
+.modal.decoy-dialog {
+  width: min(860px, 100%);
+}
+
+.decoy-layout {
+  display: grid;
+  grid-template-columns: 230px 1fr;
+  gap: 14px;
+  min-height: 380px;
+}
+
+.decoy-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  border-right: 1px solid var(--border);
+  padding-right: 12px;
+}
+
+.decoy-chat {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px;
+  border: none;
+  border-radius: 10px;
+  background: none;
+  text-align: left;
+}
+
+.decoy-chat:hover {
+  background: var(--hover);
+}
+
+.decoy-chat.active {
+  background: var(--panel-2);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.decoy-new {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.decoy-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.decoy-head {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.decoy-head .input {
+  flex: 1;
+  font-weight: 700;
+}
+
+.decoy-messages {
+  flex: 1;
+  min-height: 220px;
+  max-height: 46vh;
+  overflow-y: auto;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 4px 12px 12px;
+}
+
+.decoy-messages .icon-btn {
+  opacity: 0.4;
+}
+
+.decoy-messages .msg-row:hover .icon-btn {
+  opacity: 1;
+}
+
+.decoy-time {
+  font-size: 11px;
+  opacity: 0.7;
+  margin-top: 2px;
+}
+
+.decoy-compose {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.decoy-compose .input {
+  width: auto;
+}
+
+.decoy-compose .grow {
+  flex: 1 1 200px;
+}
+
+.seg {
+  display: inline-flex;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+}
+
+.seg label {
+  padding: 7px 12px;
+  cursor: pointer;
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.seg label.active {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.seg input {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+}
+
+@media (max-width: 820px) {
+  .decoy-layout {
+    grid-template-columns: 1fr;
+  }
+  .decoy-list {
+    border-right: none;
+    padding-right: 0;
+  }
+}
+
+.settings-section .feature-list {
+  margin: 0;
 }

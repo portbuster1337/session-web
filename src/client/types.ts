@@ -106,7 +106,15 @@ export type Message = {
   update?: { type: 'added' | 'removed' | 'promoted' | 'left' | 'name' | 'avatar'; ids?: Array<string>; name?: string };
 };
 
+/** session-desktop themes (ts/themes/constants/colors.tsx) */
+export type ThemeId = 'classic-dark' | 'classic-light' | 'ocean-dark' | 'ocean-light';
+export type PrimaryColor = 'green' | 'blue' | 'yellow' | 'pink' | 'purple' | 'orange' | 'red';
+
 export type Settings = {
+  /** Appearance (session-desktop: theme, primary color, "Auto Dark Mode") */
+  theme: ThemeId;
+  primaryColor: PrimaryColor;
+  followSystemTheme: boolean;
   readReceipts: boolean;
   typingIndicators: boolean;
   stripMetadata: boolean;
@@ -118,6 +126,9 @@ export type Settings = {
 };
 
 export const DEFAULT_SETTINGS: Settings = {
+  theme: 'classic-dark',
+  primaryColor: 'green',
+  followSystemTheme: false,
   readReceipts: false,
   typingIndicators: false,
   hideMessageRequests: false,
