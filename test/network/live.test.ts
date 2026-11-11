@@ -35,8 +35,13 @@ after(() => {
   relay?.kill();
 });
 
-test('snode pool, onion paths and network time', async () => {
+test('snode pool (seed node, then the consensus of 3 service nodes), onion paths and network time', async () => {
   await net.ensurePool();
+  assert.ok(net.poolSize > 100, `pool size ${net.poolSize}`);
+  assert.equal(net.poolSource, 'seed', 'the first list comes from a seed node');
+  // a refresh asks service nodes (through onion paths), like session-desktop
+  await net.ensurePool(true);
+  assert.equal(net.poolSource, 'snodes');
   assert.ok(net.poolSize > 100, `pool size ${net.poolSize}`);
   await net.syncTime();
   assert.ok(Math.abs(net.now() - Date.now()) < 5 * 60 * 1000);

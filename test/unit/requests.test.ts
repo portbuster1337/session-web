@@ -18,13 +18,15 @@ import * as M from '../../src/client/messages';
 await sodiumReady();
 
 const offline: Transport = {
-  seedSnodes: async () => {
+  seed: async () => {
     throw new Error('offline');
   },
   onion: async () => {
     throw new Error('offline');
   },
-  ping: async () => false,
+  probe: async () => {
+    throw new Error('offline');
+  },
 };
 
 type Sent = { dest: string; data: Uint8Array };

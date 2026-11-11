@@ -11,7 +11,7 @@
     "test": "node --import tsx --test test/unit/*.test.ts",
     "test:network": "node --import tsx --test --test-timeout=600000 test/network/*.test.ts",
     "e2e": "node --import tsx --test --test-timeout=1800000 test/e2e/browser.test.ts",
-    "test:interop": "node --import tsx --test test/interop/libsession.test.ts"
+    "test:interop": "node --import tsx --test test/interop/*.test.ts"
   },
   "license": "GPL-3.0",
   "type": "module",

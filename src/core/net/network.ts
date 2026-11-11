@@ -9,6 +9,7 @@ import {
   parseSnodeOnionResponse,
 } from './onion';
 import { Snode, Transport, TransportError, parseSnode } from './types';
+import { fromUtf8, utf8 } from '../bytes';
 
 export type NetLog = (level: 'debug' | 'info' | 'warn' | 'error', msg: string) => void;
 
@@ -36,6 +37,10 @@ export class ClockOutOfSyncError extends Error {
 
 const MIN_POOL = 12;
 const POOL_MAX_AGE_MS = 24 * 3600 * 1000;
+/** session-desktop SnodePoolConstants.requiredSnodesForAgreement */
+const REQUIRED_SNODES_FOR_AGREEMENT = 24;
+/** session-desktop SeedNodeAPI seed nodes (port 4443, certificates pinned by the relay) */
+const SEED_HOSTS = ['seed1.getsession.org', 'seed2.getsession.org', 'seed3.getsession.org'];
 const DESIRED_GUARDS = 2;
 const HOPS = 3;
 const PATH_FAILURE_THRESHOLD = 3;
@@ -55,6 +60,11 @@ function shuffle<T>(arr: Array<T>): Array<T> {
     [a[i], a[j]] = [a[j], a[i]];
   }
   return a;
+}
+
+function uniqueSnodes(list: Array<Snode>): Array<Snode> {
+  const seen = new Set<string>();
+  return list.filter(n => !seen.has(n.ed25519) && seen.add(n.ed25519));
 }
 
 function sample<T>(arr: Array<T>): T | undefined {
@@ -81,6 +91,8 @@ export class Network {
   /** called whenever pool/paths/swarms change (to persist encrypted state, update UI) */
   onChange: (() => void) | null = null;
   stats = { onionRequests: 0, failures: 0 };
+  /** where the current service node list came from */
+  poolSource: 'seed' | 'snodes' | null = null;
 
   constructor(
     private readonly transport: Transport,
@@ -157,11 +169,100 @@ export class Network {
     await this.refreshPool();
   }
 
+  /** session-desktop SeedNodeAPI.getSnodesFromSeedUrl, from a random seed node */
+  private async snodesFromSeeds(): Promise<Array<Snode>> {
+    const body = utf8(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'get_n_service_nodes',
+        params: {
+          active_only: true,
+          fields: { public_ip: true, storage_port: true, pubkey_x25519: true, pubkey_ed25519: true, requested_unlock_height: true, height: true },
+        },
+      })
+    );
+    let lastErr: unknown;
+    for (const host of shuffle(SEED_HOSTS)) {
+      try {
+        const r = await this.transport.seed(host, body, 15000);
+        if (r.status !== 200) throw new Error(`seed ${host} returned ${r.status}`);
+        const states = JSON.parse(fromUtf8(r.body))?.result?.service_node_states;
+        if (!Array.isArray(states)) throw new Error(`invalid reply from ${host}`);
+        const list = uniqueSnodes(states.map(parseSnode).filter(Boolean) as Array<Snode>);
+        if (list.length < MIN_POOL) throw new Error(`too few service nodes from ${host} (${list.length})`);
+        this.log('info', `snode list: ${list.length} from ${host}`);
+        return list;
+      } catch (e) {
+        lastErr = e;
+        this.log('warn', `seed node ${host}: ${(e as Error).message}`);
+      }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error('all seed nodes failed');
+  }
+
+  /** session-desktop ServiceNodesList.getSnodePoolFromSnode (an onion request) */
+  private async snodesFromSnode(target: Snode): Promise<Array<Snode>> {
+    const [r] = await this.batchOnce(
+      target,
+      [
+        {
+          method: 'oxend_request',
+          params: {
+            endpoint: 'get_service_nodes',
+            params: { active_only: true, fields: { public_ip: true, storage_port: true, pubkey_x25519: true, pubkey_ed25519: true } },
+          },
+        },
+      ],
+      'batch',
+      10000
+    );
+    const states = (r?.body as { result?: { service_node_states?: unknown } } | undefined)?.result?.service_node_states;
+    if (r?.code !== 200 || !Array.isArray(states)) throw new Error('invalid service node list from a snode');
+    return uniqueSnodes(states.map(parseSnode).filter(Boolean) as Array<Snode>);
+  }
+
+  /**
+   * session-desktop tryToGetConsensusWithSnodesWithRetries: the list three random service nodes
+   * agree on (at least 24 nodes in common), so a refresh does not depend on the seed nodes.
+   */
+  private async snodesFromConsensus(): Promise<Array<Snode>> {
+    let lastErr: unknown;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        const targets = shuffle(this.pool).slice(0, 3);
+        if (targets.length < 3) throw new Error('not enough snodes');
+        const lists = await Promise.all(targets.map(t => this.snodesFromSnode(t)));
+        const key = (n: Snode) => `${n.ip}:${n.port}`;
+        const others = lists.slice(1).map(l => new Set(l.map(key)));
+        const common = lists[0].filter(n => others.every(o => o.has(key(n))));
+        if (common.length < REQUIRED_SNODES_FOR_AGREEMENT) throw new Error(`inconsistent snode pools (${common.length} in common)`);
+        return common;
+      } catch (e) {
+        lastErr = e;
+      }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error('no snode consensus');
+  }
+
   private refreshPool(): Promise<void> {
     if (!this.poolPromise) {
       this.poolPromise = (async () => {
-        const list = await this.transport.seedSnodes();
-        if (list.length < MIN_POOL) throw new Error(`seed returned too few snodes (${list.length})`);
+        let list: Array<Snode> | null = null;
+        let source: 'seed' | 'snodes' = 'snodes';
+        // like session-desktop: refresh from the service nodes themselves, the seed nodes are the fallback
+        if (this.pool.length >= MIN_POOL) {
+          try {
+            list = await this.snodesFromConsensus();
+            this.log('info', `snode list: ${list.length} agreed on by 3 service nodes`);
+          } catch (e) {
+            this.log('warn', `snode list from service nodes failed (${(e as Error).message}), using a seed node`);
+          }
+        }
+        if (!list) {
+          list = await this.snodesFromSeeds();
+          source = 'seed';
+        }
+        this.poolSource = source;
         this.pool = shuffle(list);
         this.poolFetchedAt = Date.now();
         const eds = new Set(this.pool.map(n => n.ed25519));
@@ -207,6 +308,22 @@ export class Network {
 
   // ---------------------------------------------------------------------- paths
 
+  /**
+   * session-desktop testGuardNode: is a candidate guard reachable? (desktop asks for our swarm here;
+   * the anonymous `info` request tells the same without revealing who we are)
+   */
+  private async probeGuard(n: Snode): Promise<boolean> {
+    try {
+      const r = await this.transport.probe(n, utf8(JSON.stringify({ method: 'info', params: {} })), 10000);
+      if (r.status !== 200) return false;
+      const j = JSON.parse(fromUtf8(r.body));
+      this.noteNetworkTime(j?.timestamp ?? j?.t);
+      return typeof j === 'object' && j !== null && ('version' in j || 'timestamp' in j || 't' in j);
+    } catch {
+      return false;
+    }
+  }
+
   private async selectGuards(): Promise<void> {
     const inUse = new Set(this.guards.map(g => g.ed25519));
     let candidates = shuffle(this.pool.filter(n => !inUse.has(n.ed25519)));
@@ -216,7 +333,7 @@ export class Network {
         throw new Error(`could not find enough reachable guard nodes (${this.guards.length})`);
       }
       const batch = candidates.splice(0, DESIRED_GUARDS - this.guards.length + 1);
-      const ok = await Promise.all(batch.map(n => this.transport.ping(n)));
+      const ok = await Promise.all(batch.map(n => this.probeGuard(n)));
       batch.forEach((n, i) => {
         if (ok[i] && this.guards.length < DESIRED_GUARDS && !this.guards.some(g => subnet24(g.ip) === subnet24(n.ip))) {
           this.guards.push(n);

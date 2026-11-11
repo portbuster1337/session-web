@@ -1037,7 +1037,13 @@ function NetworkTab(props: { client: SessionClient }) {
           </div>
         ))}
         <p class="muted small">
-          Service nodes known: {client.net.poolSize} · onion requests sent: {stats.onionRequests} · failures: {stats.failures}
+          Service nodes known: {client.net.poolSize}
+          {client.net.poolSource ? ` (${client.net.poolSource === 'snodes' ? 'list agreed on by 3 service nodes' : 'list from a seed node'})` : ''} · onion requests sent:{' '}
+          {stats.onionRequests} · failures: {stats.failures}
+        </p>
+        <p class="muted small">
+          Every request is built and encrypted in this browser. The local relay only passes the encrypted bytes on to the node this
+          browser picked; it makes no requests of its own and cannot read what it forwards.
         </p>
       </section>
     </div>

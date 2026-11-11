@@ -1,10 +1,17 @@
 #!/usr/bin/env node
 // Session Web privacy relay + static file server. Zero dependencies.
 //
-// Browsers cannot talk to Session service nodes directly (self-signed TLS, no CORS), so this relay
-// forwards *opaque onion-encrypted blobs* to the guard node the client picked. It cannot read
-// messages, does not know recipients/senders or Account IDs, and keeps no logs. It also fetches the
-// public snode list from the seed nodes using the same certificate pinning as Session Desktop.
+// Every Session API request is built, encrypted and checked in the browser. Browsers just cannot
+// open the connections themselves (service nodes and seed nodes use self-signed TLS and send no
+// CORS headers), so this relay only forwards the browser's bytes:
+//   POST /api/onion?ip=&port=  an onion-encrypted blob to the guard node the browser picked
+//                              (https://guard/onion_req/v2)
+//   POST /api/probe?ip=&port=  the browser's reachability check of a candidate guard node: only the
+//                              anonymous `info` request (https://node/storage_rpc/v1)
+//   POST /api/seed?host=       the browser's request for the public service node list to a seed
+//                              node, over TLS with the certificate pinned like Session Desktop
+// It never makes requests of its own, does not parse or change what it forwards, cannot read
+// messages, does not know recipients/senders or Account IDs, and keeps no logs.
 //
 // Usage: node server/relay.mjs [--port 8787] [--host 127.0.0.1] [--dist ./dist]
 // Env:   PORT, HOST, ALLOWED_HOSTS (comma separated Host header values when deployed behind a proxy),
@@ -135,16 +142,26 @@ LDpU7zGjcD/A19tfdfMFTOmETuq40I8xxtlR2NENFOAL
   },
 ];
 
-function fetchFromSeed(seed) {
-  const body = JSON.stringify({
-    jsonrpc: '2.0',
-    id: '0',
-    method: 'get_n_service_nodes',
-    params: {
-      active_only: true,
-      fields: { public_ip: true, storage_port: true, pubkey_x25519: true, pubkey_ed25519: true },
-    },
-  });
+/** Public unicast IPv4 only, so the relay cannot be used to reach local or private networks. */
+function isPublicIPv4(ip) {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
+  if (!m) return false;
+  const [a, b, c] = m.slice(1, 4).map(Number);
+  if (m.slice(1).some(x => Number(x) > 255 || (x.length > 1 && x.startsWith('0')))) return false;
+  if (a === 0 || a === 10 || a === 127 || a >= 224) return false; // this network, private, loopback, multicast, reserved
+  if (a === 100 && b >= 64 && b <= 127) return false; // carrier-grade NAT
+  if (a === 169 && b === 254) return false; // link local (incl. cloud metadata endpoints)
+  if (a === 172 && b >= 16 && b <= 31) return false;
+  if (a === 192 && b === 168) return false;
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return false;
+  if (a === 198 && (b === 18 || b === 19)) return false; // benchmarking
+  if (a === 198 && b === 51 && c === 100) return false;
+  if (a === 203 && b === 0 && c === 113) return false;
+  return true;
+}
+
+/** Forwards the browser's request body to a seed node (pinned certificate), unchanged. */
+function forwardToSeed(seed, payload) {
   return new Promise((resolve, reject) => {
     const req = https.request(
       {
@@ -163,7 +180,7 @@ function fetchFromSeed(seed) {
         },
         headers: {
           'Content-Type': 'application/json',
-          'Content-Length': Buffer.byteLength(body),
+          'Content-Length': payload.length,
           'User-Agent': 'WhatsApp',
           'Accept-Language': 'en-us',
         },
@@ -177,79 +194,18 @@ function fetchFromSeed(seed) {
           if (size > 8 * 1024 * 1024) req.destroy(new Error('seed response too large'));
           else chunks.push(c);
         });
-        res.on('end', () => {
-          try {
-            if (res.statusCode !== 200) throw new Error(`seed ${seed.host} returned ${res.statusCode}`);
-            const j = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-            const states = j?.result?.service_node_states;
-            if (!Array.isArray(states)) throw new Error('invalid seed response');
-            const snodes = states
-              .filter(
-                s =>
-                  typeof s.public_ip === 'string' &&
-                  /^\d{1,3}(\.\d{1,3}){3}$/.test(s.public_ip) &&
-                  s.public_ip !== '0.0.0.0' &&
-                  Number.isInteger(s.storage_port) &&
-                  s.storage_port > 0 &&
-                  /^[0-9a-f]{64}$/.test(s.pubkey_ed25519 || '') &&
-                  /^[0-9a-f]{64}$/.test(s.pubkey_x25519 || '')
-              )
-              .map(s => ({ ip: s.public_ip, port: s.storage_port, ed25519: s.pubkey_ed25519, x25519: s.pubkey_x25519 }));
-            resolve(snodes);
-          } catch (e) {
-            reject(e);
-          }
-        });
+        res.on('end', () => resolve({ status: res.statusCode || 0, body: Buffer.concat(chunks) }));
         res.on('error', reject);
       }
     );
     req.on('timeout', () => req.destroy(new Error('seed timeout')));
     req.on('error', reject);
-    req.end(body);
+    req.end(payload);
   });
 }
 
-let snodeCache = { list: [], byAddr: new Set(), fetchedAt: 0 };
-let snodeFetch = null;
-
-async function getSnodes(force = false) {
-  const age = Date.now() - snodeCache.fetchedAt;
-  if (!force && snodeCache.list.length && age < 30 * 60 * 1000) return snodeCache.list;
-  if (force && age < 60 * 1000 && snodeCache.list.length) return snodeCache.list;
-  if (!snodeFetch) {
-    snodeFetch = (async () => {
-      const order = [...SEEDS].sort(() => crypto.randomInt(3) - 1);
-      let lastErr;
-      for (const seed of order) {
-        try {
-          const list = await fetchFromSeed(seed);
-          if (list.length < 12) throw new Error(`too few snodes from ${seed.host}`);
-          snodeCache = { list, byAddr: new Set(list.map(s => `${s.ip}:${s.port}`)), fetchedAt: Date.now() };
-          dlog(`snode list: ${list.length} from ${seed.host}`);
-          return list;
-        } catch (e) {
-          lastErr = e;
-          dlog(`seed ${seed.host} failed: ${e.message}`);
-        }
-      }
-      if (snodeCache.list.length) return snodeCache.list;
-      throw lastErr || new Error('all seed nodes failed');
-    })().finally(() => {
-      snodeFetch = null;
-    });
-  }
-  return snodeFetch;
-}
-
-async function isKnownSnode(ip, port) {
-  const key = `${ip}:${port}`;
-  if (snodeCache.byAddr.has(key)) return true;
-  await getSnodes(true).catch(() => undefined);
-  return snodeCache.byAddr.has(key);
-}
-
-// keep-alive agent for snodes: they use self-signed certificates; the onion layer encryption is
-// keyed to the x25519 key from the (pinned) seed node list, which is what authenticates the node.
+// keep-alive agent for snodes: they use self-signed certificates; the onion encryption (done in the
+// browser) is keyed to each node's x25519 key from the seed node list, which authenticates them.
 const snodeAgent = new https.Agent({ keepAlive: true, maxSockets: 64, rejectUnauthorized: false });
 
 function forwardToSnode(ip, port, pathName, payload, timeoutMs) {
@@ -405,11 +361,11 @@ function jsonReply(res, status, obj) {
 function parseTarget(url) {
   const ip = url.searchParams.get('ip') || '';
   const port = Number(url.searchParams.get('port'));
-  if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(ip) || !Number.isInteger(port) || port <= 0 || port > 65535) return null;
+  if (!isPublicIPv4(ip) || !Number.isInteger(port) || port < 1024 || port > 65535) return null;
   return { ip, port };
 }
 
-const stats = { onion: 0, errors: 0, startedAt: Date.now() };
+const startedAt = Date.now();
 
 async function handleApi(req, res, url) {
   // CSRF / cross-site use protection: custom header (forces CORS preflight, which we never answer
@@ -427,15 +383,6 @@ async function handleApi(req, res, url) {
   }
   if (rateLimited(req)) return jsonReply(res, 429, { error: 'slow down' });
 
-  if (url.pathname === '/api/snodes' && req.method === 'GET') {
-    try {
-      const list = await getSnodes();
-      return jsonReply(res, 200, { snodes: list });
-    } catch (e) {
-      return jsonReply(res, 502, { error: `seed nodes unreachable: ${e.message}` });
-    }
-  }
-
   if (url.pathname === '/api/onion' && req.method === 'POST') {
     const t = parseTarget(url);
     if (!t) return jsonReply(res, 400, { error: 'bad target' });
@@ -445,8 +392,6 @@ async function handleApi(req, res, url) {
     } catch {
       return jsonReply(res, 413, { error: 'payload too large' });
     }
-    if (!(await isKnownSnode(t.ip, t.port))) return jsonReply(res, 403, { error: 'unknown service node' });
-    stats.onion++;
     try {
       const r = await forwardToSnode(t.ip, t.port, '/onion_req/v2', payload, 65000);
       res.writeHead(
@@ -455,25 +400,53 @@ async function handleApi(req, res, url) {
       );
       return res.end(r.body);
     } catch (e) {
-      stats.errors++;
       return jsonReply(res, 502, { error: `guard unreachable: ${e.message}` });
     }
   }
 
-  if (url.pathname === '/api/ping' && req.method === 'POST') {
+  if (url.pathname === '/api/probe' && req.method === 'POST') {
     const t = parseTarget(url);
     if (!t) return jsonReply(res, 400, { error: 'bad target' });
-    if (!(await isKnownSnode(t.ip, t.port))) return jsonReply(res, 403, { error: 'unknown service node' });
+    let payload;
     try {
-      const r = await forwardToSnode(t.ip, t.port, '/storage_rpc/v1', Buffer.from('{"method":"info","params":{}}'), 8000);
-      return jsonReply(res, 200, { ok: r.status === 200 });
+      payload = await readBody(req);
+      // only the anonymous reachability check may go to a node without onion encryption
+      const j = JSON.parse(payload.toString('utf8'));
+      if (j?.method !== 'info' || payload.length > 256) throw new Error('not allowed');
     } catch {
-      return jsonReply(res, 200, { ok: false });
+      return jsonReply(res, 400, { error: 'only the info request can be sent directly' });
+    }
+    try {
+      const r = await forwardToSnode(t.ip, t.port, '/storage_rpc/v1', payload, 8000);
+      res.writeHead(200, securityHeaders({ 'Content-Type': 'application/octet-stream', 'X-Snode-Status': String(r.status), 'Content-Length': r.body.length }));
+      return res.end(r.body);
+    } catch (e) {
+      return jsonReply(res, 502, { error: `node unreachable: ${e.message}` });
+    }
+  }
+
+  if (url.pathname === '/api/seed' && req.method === 'POST') {
+    const seed = SEEDS.find(s => s.host === url.searchParams.get('host'));
+    if (!seed) return jsonReply(res, 400, { error: 'unknown seed node' });
+    let payload;
+    try {
+      payload = await readBody(req);
+      const j = JSON.parse(payload.toString('utf8'));
+      if (j?.method !== 'get_n_service_nodes' || payload.length > 4096) throw new Error('not allowed');
+    } catch {
+      return jsonReply(res, 400, { error: 'only the service node list can be requested from seed nodes' });
+    }
+    try {
+      const r = await forwardToSeed(seed, payload);
+      res.writeHead(200, securityHeaders({ 'Content-Type': 'application/octet-stream', 'X-Seed-Status': String(r.status), 'Content-Length': r.body.length }));
+      return res.end(r.body);
+    } catch (e) {
+      return jsonReply(res, 502, { error: `seed node unreachable: ${e.message}` });
     }
   }
 
   if (url.pathname === '/api/health' && req.method === 'GET') {
-    return jsonReply(res, 200, { ok: true, snodes: snodeCache.list.length, uptimeS: Math.round((Date.now() - stats.startedAt) / 1000) });
+    return jsonReply(res, 200, { ok: true, uptimeS: Math.round((Date.now() - startedAt) / 1000) });
   }
 
   return jsonReply(res, 404, { error: 'not found' });
@@ -510,4 +483,3 @@ server.listen(PORT, HOST, () => {
   if (!fs.existsSync(path.join(DIST, 'index.html'))) console.log('note: dist/ not built yet (run npm run build)');
 });
 
-export { getSnodes };

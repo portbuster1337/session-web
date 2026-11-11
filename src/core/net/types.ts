@@ -28,14 +28,17 @@ export function parseSnode(j: SnodeJson): Snode | null {
   return { ip, port, ed25519: ed, x25519: x };
 }
 
-/** Abstraction over how the browser reaches the network (the local privacy relay). */
+/**
+ * How the browser reaches the network: the local privacy relay forwards the bytes built here.
+ * Every request is built and every reply checked by the client; the relay makes no requests itself.
+ */
 export interface Transport {
-  /** Snode list as obtained from the seed nodes (certificate-pinned) */
-  seedSnodes(): Promise<Array<Snode>>;
+  /** POST a request built by the client to a seed node's /json_rpc (certificate pinned by the relay) */
+  seed(host: string, body: Uint8Array, timeoutMs: number): Promise<{ status: number; body: Uint8Array }>;
   /** POST an opaque onion blob to https://guard/onion_req/v2 */
   onion(guard: Snode, payload: Uint8Array, timeoutMs: number): Promise<{ status: number; body: Uint8Array }>;
-  /** Liveness check of a candidate guard node (no identifying data) */
-  ping(guard: Snode): Promise<boolean>;
+  /** POST the anonymous `info` request to https://node/storage_rpc/v1 (is a candidate guard reachable?) */
+  probe(node: Snode, body: Uint8Array, timeoutMs: number): Promise<{ status: number; body: Uint8Array }>;
 }
 
 export class TransportError extends Error {}

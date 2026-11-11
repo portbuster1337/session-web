@@ -59,13 +59,15 @@ class FakeSwarm {
 }
 
 const offline: Transport = {
-  seedSnodes: async () => {
+  seed: async () => {
     throw new Error('offline');
   },
   onion: async () => {
     throw new Error('offline');
   },
-  ping: async () => false,
+  probe: async () => {
+    throw new Error('offline');
+  },
 };
 
 const NODE: Snode = { ip: '127.0.0.1', port: 1, ed25519: 'a'.repeat(64), x25519: 'b'.repeat(64) };
@@ -115,8 +117,9 @@ test('a second device signing in gets the profile, contacts and their state from
 
   a.startConversation(bob.id.sessionId);
   await a.sendMessage(bob.id.sessionId, { body: 'hi Bob' });
-  deliver(swarm, a.sessionId, bob.id, visible(bob, Date.now(), 'hi Alice'), Date.now());
-  deliver(swarm, a.sessionId, carol.id, visible(carol, Date.now() - 5000, 'hello from Carol'), Date.now() - 5000);
+  const now = Date.now();
+  deliver(swarm, a.sessionId, bob.id, visible(bob, now, 'hi Alice'), now);
+  deliver(swarm, a.sessionId, carol.id, visible(carol, now - 5000, 'hello from Carol'), now - 5000);
   await sync(a);
   a.setNickname(bob.id.sessionId, 'Bobby');
   a.setPinned(bob.id.sessionId, true);
