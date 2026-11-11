@@ -1,7 +1,8 @@
-# Codeberg Pages (git-pages) response headers: nothing on this site loads from anywhere else, and it
-# runs no scripts.
+# Codeberg Pages (git-pages) response headers for Session Web, the same policy as server/relay.mjs:
+# nothing loads from anywhere else; wss: is for the relays users choose, ws://127.0.0.1 and
+# ws://localhost for a relay on their own computer.
 /*
-  Content-Security-Policy: default-src 'none'; img-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; upgrade-insecure-requests
+  Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self' wss: ws://127.0.0.1:* ws://localhost:*; font-src 'self'; worker-src 'self' blob:; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'
   Referrer-Policy: no-referrer
   X-Frame-Options: DENY
-  Permissions-Policy: camera=(), microphone=(), geolocation=(), interest-cohort=()
+  Permissions-Policy: camera=(), geolocation=(), payment=(), usb=(), microphone=(self), interest-cohort=()
