@@ -49,6 +49,26 @@ export function encryptForRecipient(
   return s.crypto_box_seal(signed, recipientX25519);
 }
 
+const BOX_HASHKEY = new TextEncoder().encode('SessionBoxEphemeralHashKey');
+
+/**
+ * libsession encrypt_for_recipient_deterministic: like encryptForRecipient, but the ephemeral key
+ * is derived from (our seed, recipient, message), so the same input always gives the same output.
+ * Only used where that is intended (the protobuf wrapping of our own config messages).
+ */
+export function encryptForRecipientDeterministic(edSk: Uint8Array, recipientX25519: Uint8Array, message: Uint8Array): Uint8Array {
+  const s = sodium();
+  if (edSk.length !== 64) throw new Error('expected 64 byte ed25519 secret key');
+  if (recipientX25519.length !== 32) throw new Error('expected 32 byte recipient key');
+  const edPk = edSk.subarray(32);
+  const sig = s.crypto_sign_detached(concat(message, edPk, recipientX25519), edSk);
+  const signed = concat(message, edPk, sig);
+  const seed = s.crypto_generichash(32, concat(edSk.subarray(0, 32), recipientX25519, message), BOX_HASHKEY);
+  const eph = s.crypto_box_seed_keypair(seed);
+  const nonce = s.crypto_generichash(24, concat(eph.publicKey, recipientX25519), null);
+  return concat(eph.publicKey, s.crypto_box_easy(signed, nonce, recipientX25519, eph.privateKey));
+}
+
 export function decryptIncoming(
   xPk: Uint8Array,
   xSk: Uint8Array,

@@ -35,7 +35,6 @@ import {
   type GroupInfo,
   type GroupKey,
   type GroupMember,
-  type UserGroupEntry,
 } from '../core/groups';
 import { encodeFor1o1 } from '../core/protocol';
 import { SessionProtos, num } from '../core/proto';
@@ -45,6 +44,14 @@ import type { Snode } from '../core/net/types';
 import { AttachmentDomain, attachmentEncrypt } from '../core/attachments';
 import { uploadToFileServer } from '../core/net/fileServer';
 import type { SessionClient } from './client';
+import {
+  userGroupsGet,
+  userGroupsMarkDestroyed,
+  userGroupsMarkInvited,
+  userGroupsMarkKicked,
+  userGroupsSet,
+  type GroupEntry,
+} from '../core/userConfigs';
 import type { Message } from './types';
 
 export type GroupState = {
@@ -186,7 +193,19 @@ export class GroupManager {
     g.name = inv.name || g.name;
     g.invitedBy = sender;
     g.inviteHash = hash;
-    this.c.forgetRemovedGroup(groupId);
+    const invitePending = g.invitePending;
+    this.c.configGroups(cfg => {
+      const isNew = !userGroupsGet(cfg, groupId);
+      const a = userGroupsSet(cfg, {
+        id: groupId,
+        name: inv.name || null,
+        authData: auth,
+        invitePending,
+        ...(isNew ? { joinedSeconds: Math.floor(this.c.net.now() / 1000), priority: 0 } : {}),
+      });
+      const b = userGroupsMarkInvited(cfg, groupId);
+      return a || b;
+    });
     const convo = this.c.getOrCreateConvo(groupId);
     convo.type = 'group';
     convo.name = g.info?.name ?? inv.name ?? convo.name;
@@ -217,7 +236,17 @@ export class GroupManager {
     }
     g.adminSeed = seed.slice();
     g.name = p.name || g.name;
-    this.c.forgetRemovedGroup(groupId);
+    const invitePending = g.invitePending;
+    this.c.configGroups(cfg => {
+      const isNew = !userGroupsGet(cfg, groupId);
+      return userGroupsSet(cfg, {
+        id: groupId,
+        name: p.name || null,
+        secretKey: kp.privateKey,
+        invitePending,
+        ...(isNew ? { joinedSeconds: Math.floor(this.c.net.now() / 1000), priority: 0 } : {}),
+      });
+    });
     const convo = this.c.getOrCreateConvo(groupId);
     convo.type = 'group';
     convo.name ??= p.name ?? undefined;
@@ -246,30 +275,56 @@ export class GroupManager {
     };
   }
 
-  /** Groups listed in our UserGroups config (sign in on a new device). */
-  restoreFromUserGroups(entries: Array<UserGroupEntry>) {
+  all(): Array<GroupState> {
+    return [...this.groups.values()];
+  }
+
+  /**
+   * session-desktop handleGroupUpdate: the 03 groups of our UserGroups config (joined, accepted,
+   * promoted or left on another device, or after signing in). Once the configs are synced, groups
+   * that are no longer listed were left or deleted elsewhere and are removed here too.
+   */
+  applyUserGroups(entries: Array<GroupEntry>, synced: boolean) {
+    const listed = new Set(entries.map(e => e.id));
     for (const e of entries) {
-      if (e.removedStatus > 0) continue;
       let g = this.groups.get(e.id);
+      const convo = this.c.getOrCreateConvo(e.id);
+      convo.type = 'group';
       if (!g) {
         g = this.newGroup(e.id);
         g.joinedAt = e.joinedSeconds ? e.joinedSeconds * 1000 : Date.now();
         g.invitePending = e.invited;
         g.inviteResponseSent = !e.invited;
+        g.kicked = e.removedStatus === 1;
+        g.destroyed = e.removedStatus === 2;
+        g.name = e.name || undefined;
         this.groups.set(e.id, g);
+        convo.name = e.name || convo.name;
+        convo.active = true;
+        if (!this.c.messages.get(e.id)?.length) convo.lastActivity = g.joinedAt;
+        if (!g.invitePending && !g.kicked && !g.destroyed) void this.pollGroup(e.id).catch(err => this.c.log('warn', `group poll: ${err.message}`));
+      } else if (g.invitePending && !e.invited) {
+        // accepted on another device
+        g.invitePending = false;
+        g.inviteResponseSent = true;
+        void this.pollGroup(e.id).catch(err => this.c.log('warn', `group poll: ${err.message}`));
       }
-      if (e.adminSeed) g.adminSeed = e.adminSeed;
-      if (e.authData) g.authData = e.authData;
-      g.name = g.name ?? e.name;
-      const convo = this.c.getOrCreateConvo(e.id);
-      convo.type = 'group';
-      convo.name = g.info?.name ?? e.name ?? convo.name;
+      if (e.secretKey && !g.adminSeed) g.adminSeed = e.secretKey.slice(0, 32);
+      if (e.authData && !g.authData && !g.adminSeed) g.authData = e.authData;
+      if (e.removedStatus === 2) g.destroyed = true;
+      else if (e.removedStatus === 1) g.kicked = true;
       convo.approved = !g.invitePending;
       convo.approvedMe = true;
-      convo.active = true;
-      if (e.priority > 0) convo.priority = e.priority;
-      if (e.priority < 0) convo.hidden = true;
+      // the priority is the one field of a known 03 group that comes from UserGroups (session-desktop)
+      convo.priority = Math.max(0, e.priority);
       this.c.touchConvo(convo);
+    }
+    if (synced) {
+      for (const g of [...this.groups.values()]) {
+        if (listed.has(g.id)) continue;
+        this.groups.delete(g.id);
+        this.c.deleteConversation(g.id);
+      }
     }
     this.dirty();
   }
@@ -278,6 +333,7 @@ export class GroupManager {
     const g = this.groups.get(groupId);
     if (!g) return;
     g.invitePending = false;
+    this.c.configGroups(cfg => userGroupsSet(cfg, { id: groupId, invitePending: false }));
     const convo = this.c.getOrCreateConvo(groupId);
     convo.approved = true;
     convo.active = true;
@@ -294,7 +350,7 @@ export class GroupManager {
     if (!g) return;
     const hash = g.inviteHash;
     this.groups.delete(groupId);
-    this.c.rememberRemovedGroup(groupId);
+    this.c.configForgetGroup(groupId);
     this.c.deleteConversation(groupId);
     this.dirty();
     this.c.emit();
@@ -495,6 +551,7 @@ export class GroupManager {
     }
     if (info.destroyed && !g.destroyed) {
       g.destroyed = true;
+      this.c.configGroups(cfg => userGroupsMarkDestroyed(cfg, g.id));
       this.c.addSystemMessage(g.id, this.c.sessionId, this.c.net.now(), 'group-destroyed');
     }
     this.c.touchConvo(convo);
@@ -504,6 +561,7 @@ export class GroupManager {
     if (g.kicked) return;
     g.kicked = true;
     g.authData = undefined;
+    this.c.configGroups(cfg => userGroupsMarkKicked(cfg, g.id));
     this.c.addSystemMessage(g.id, this.c.sessionId, this.c.net.now(), 'group-kicked');
     this.dirty();
   }
@@ -648,7 +706,7 @@ export class GroupManager {
       await this.sendContent(groupId, this.groupUpdateContent(sentAt + 1, { memberLeftNotificationMessage: {} }, false), sentAt + 1, TTL.CONTENT).catch(() => undefined);
     }
     this.groups.delete(groupId);
-    this.c.rememberRemovedGroup(groupId);
+    this.c.configForgetGroup(groupId);
     this.c.deleteConversation(groupId);
     this.dirty();
   }
@@ -719,6 +777,9 @@ export class GroupManager {
     g.inviteResponseSent = true;
     g.name = trimmed;
     this.groups.set(groupId, g);
+    this.c.configGroups(cfg =>
+      userGroupsSet(cfg, { id: groupId, secretKey: kp.privateKey, name: trimmed, joinedSeconds: Math.floor(this.c.net.now() / 1000), invitePending: false, priority: 0 })
+    );
     const all = [this.c.sessionId, ...members];
     const { message: keysMsg, key } = buildRekey(kp.privateKey, all, 0);
     g.keys = mergeKeys([], [{ key, generation: 0, timestamp: this.c.net.now() }]);
@@ -913,7 +974,7 @@ export class GroupManager {
     setInfoField(infoData, '!', 1);
     await this.pushConfigs(g, { infoData });
     this.groups.delete(groupId);
-    this.c.rememberRemovedGroup(groupId);
+    this.c.configForgetGroup(groupId);
     this.c.deleteConversation(groupId);
     this.dirty();
   }

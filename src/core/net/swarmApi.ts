@@ -73,6 +73,22 @@ export function storeRequest(destination: string, data: Uint8Array, ttlMs: numbe
   };
 }
 
+/** Store in one of our own (authenticated) namespaces, e.g. a user config (session-desktop StoreUserConfigSubRequest). */
+export function storeOwnRequest(id: Identity, namespace: number, data: Uint8Array, ttlMs: number, now: number) {
+  return {
+    method: 'store',
+    params: {
+      pubkey: id.sessionId,
+      pubkey_ed25519: toHex(id.edPk),
+      namespace,
+      ttl: ttlMs,
+      timestamp: now,
+      data: toBase64(data),
+      signature: signRequest(id, `store${namespace === 0 ? '' : namespace}${now}`),
+    },
+  };
+}
+
 export function deleteHashesRequest(id: Identity, hashes: Array<string>) {
   return {
     method: 'delete',

@@ -8,15 +8,41 @@ import {
   legacyDecryptProfile,
   unpadToSize,
 } from '../core/attachments';
-import { fromBase64, fromHex, randomBytes, toBase64, toHex, utf8 } from '../core/bytes';
+import { bytesEqual, fromBase64, fromHex, randomBytes, toBase64, toHex, utf8 } from '../core/bytes';
+import { btEncode } from '../core/bt';
 import {
-  ConfigNamespace,
-  parseConfigMessages,
-  readContacts,
-  readUserProfile,
-  type ParsedConfig,
-} from '../core/config';
-import { btDict, btInt } from '../core/bt';
+  USER_CONFIG_NAMESPACES,
+  UserConfig,
+  contactsErase,
+  contactsGet,
+  contactsGetAll,
+  contactsSet,
+  isErasedGroupStub,
+  profileGet,
+  profileSetName,
+  profileSetNtsExpiry,
+  profileSetNtsPriority,
+  profileSetPic,
+  profileSetReuploadPic,
+  userGroupsErase,
+  userGroupsGet,
+  userGroupsGetAll,
+  userGroupsMarkDestroyed,
+  userGroupsMarkInvited,
+  userGroupsMarkKicked,
+  userGroupsOtherCounts,
+  userGroupsSet,
+  utf8Truncate,
+  volatileErase1o1,
+  volatileEraseGroup,
+  volatileGetAll1o1,
+  volatileGetAllGroups,
+  volatileSet1o1,
+  volatileSetGroup,
+  type ConfigDump,
+  type GroupSet,
+  type UserConfigNs,
+} from '../core/userConfigs';
 import { Identity, identityFromSeed, isSessionId } from '../core/keys';
 import { mnEncode } from '../core/mnemonic';
 import { SessionProtos, num } from '../core/proto';
@@ -30,11 +56,11 @@ import {
   uploadToFileServer,
 } from '../core/net/fileServer';
 import { Network, type NetLog, type NetState } from '../core/net/network';
-import { NS, TTL, deleteHashesRequest, expireRequest, maxSizeMap, retrieveRequest, storeRequest, type RetrievedMessage } from '../core/net/swarmApi';
+import { NS, TTL, deleteHashesRequest, expireRequest, maxSizeMap, retrieveRequest, storeOwnRequest, storeRequest, type RetrievedMessage } from '../core/net/swarmApi';
 import type { Snode, Transport } from '../core/net/types';
 import * as M from './messages';
 import { GroupManager, type GroupState } from './groups';
-import { isGroupId, readUserGroups } from '../core/groups';
+import { isGroupId } from '../core/groups';
 import {
   DEFAULT_SETTINGS,
   type AccountRecord,
@@ -54,22 +80,17 @@ export type ClientHooks = {
 };
 
 type PollState = { lastHashes: Record<string, string>; seen: Array<[string, number]> };
-type RawConfig = { hash: string; data: string; expiresAt: number; ts?: number };
 type ConfigState = {
-  applied: Record<number, number>;
-  raw: Record<number, Array<RawConfig>>;
-  /** last applied per-contact config values, so changes are applied edge-triggered */
-  contacts: Record<string, { blocked: boolean; priority: number; exp: string; approved?: boolean; approvedMe?: boolean; nick?: string }>;
-  /** contacts (and their priority) in the most recent Contacts config */
-  contactPriorities?: Record<string, number>;
-  /** newest timestamp of the config messages merged into the applied config, per namespace */
+  /** libsession ConfigBase state of the four user configs (session-desktop config dumps) */
+  dumps?: Partial<Record<number, ConfigDump>>;
+  /** newest storage timestamp of the merged config messages per namespace (session-desktop latestUser*EnvelopeTimestamp) */
   latestTs?: Record<number, number>;
-  /** groups declined, left or deleted here, so an older synced UserGroups config does not bring them back */
-  declinedGroups?: Array<string>;
-  ntsPriority?: number;
-  pendingGroups?: number;
-  pendingCommunities?: number;
+  /** the configs in our swarm were fetched and merged at least once; nothing is pushed before that */
+  synced?: boolean;
 };
+
+/** session-desktop ConfigTtlExtensionThrottle */
+const CONFIG_TTL_EXTENSION_INTERVAL = 3600_000;
 
 const POLL_ACTIVE_MS = 3000;
 const POLL_BACKGROUND_MS = 15000;
@@ -114,7 +135,16 @@ export class SessionClient {
   private listeners = new Set<() => void>();
   private poll: PollState = { lastHashes: {}, seen: [] };
   private seen = new Map<string, number>();
-  private configs: ConfigState = { applied: {}, raw: {}, contacts: {} };
+  private configs: ConfigState = {};
+  private userConfigs: Record<UserConfigNs, UserConfig>;
+  private configSyncQueue = new Set<string>();
+  private configSyncTimer: ReturnType<typeof setTimeout> | null = null;
+  private pushTimer: ReturnType<typeof setTimeout> | null = null;
+  private pushing: Promise<void> | null = null;
+  private pushFailures = 0;
+  private lastConfigTtlExtension = 0;
+  /** storage hashes of config messages pushed from here (they say nothing about other devices) */
+  private ownConfigHashes = new Set<string>();
   private dirty = new Set<string>();
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
   private flushing: Promise<void> | null = null;
@@ -138,6 +168,13 @@ export class SessionClient {
     this.net = new Network(transport, hooks.log);
     this.net.onChange = () => this.markDirty('net');
     this.groups = new GroupManager(this);
+    this.userConfigs = this.makeUserConfigs({});
+  }
+
+  private makeUserConfigs(dumps: Partial<Record<number, ConfigDump>>): Record<UserConfigNs, UserConfig> {
+    const out = {} as Record<UserConfigNs, UserConfig>;
+    for (const ns of USER_CONFIG_NAMESPACES) out[ns] = new UserConfig(this.id, ns, dumps[ns]);
+    return out;
   }
 
   // ===================================================================== lifecycle
@@ -191,8 +228,13 @@ export class SessionClient {
     this.poll = (await this.vault.getJSON<PollState>('poll')) ?? { lastHashes: {}, seen: [] };
     const now = Date.now();
     this.seen = new Map(this.poll.seen.filter(([, exp]) => exp > now));
-    this.configs = (await this.vault.getJSON<ConfigState>('configs')) ?? { applied: {}, raw: {}, contacts: {} };
-    this.configs.contacts ??= {};
+    const saved = (await this.vault.getJSON<ConfigState>('configs')) ?? {};
+    this.configs = { dumps: saved.dumps, latestTs: saved.latestTs ?? {}, synced: !!saved.synced && !!saved.dumps };
+    if (!saved.dumps) {
+      // configs were only read before (or this is a new account): merge everything in our swarm from the start
+      for (const k of Object.keys(this.poll.lastHashes)) if (/:[2-5]$/.test(k)) delete this.poll.lastHashes[k];
+    }
+    this.userConfigs = this.makeUserConfigs(this.configs.dumps ?? {});
     this.groups.load(await this.vault.getJSON<Array<GroupState>>('groups'));
     this.restoring = !!this.account.restoring;
     this.ensureNoteToSelf();
@@ -211,6 +253,8 @@ export class SessionClient {
     this.emit();
     this.tickTimer = setInterval(() => this.tick(), 1000);
     void this.pollLoop();
+    // changes not pushed before the last stop
+    if (USER_CONFIG_NAMESPACES.some(ns => this.userConfigs[ns].needsPush())) this.schedulePush(3000);
     void this.maintainAvatar().catch(() => undefined);
   }
 
@@ -218,6 +262,10 @@ export class SessionClient {
     this.stopped = true;
     if (this.pollTimer) clearTimeout(this.pollTimer);
     if (this.tickTimer) clearInterval(this.tickTimer);
+    if (this.pushTimer) clearTimeout(this.pushTimer);
+    this.pushTimer = null;
+    this.flushConfigSync();
+    await this.pushing?.catch(() => undefined);
     await this.flush();
   }
 
@@ -270,7 +318,7 @@ export class SessionClient {
         else if (k === 'poll') {
           this.poll.seen = [...this.seen.entries()];
           entries.push(['poll', this.poll]);
-        } else if (k === 'configs') entries.push(['configs', this.configs]);
+        } else if (k === 'configs') entries.push(['configs', this.exportConfigs()]);
         else if (k === 'groups') entries.push(['groups', this.groups.export()]);
         else if (k.startsWith('msgs:')) entries.push([k, this.messages.get(k.slice(5)) ?? []]);
       }
@@ -290,6 +338,13 @@ export class SessionClient {
   touchConvo(c: Conversation) {
     this.convos.set(c.id, c);
     this.markDirty('convos');
+    this.queueConfigSync(c.id);
+  }
+
+  private exportConfigs(): ConfigState {
+    const dumps: Partial<Record<number, ConfigDump>> = {};
+    for (const ns of USER_CONFIG_NAMESPACES) dumps[ns] = this.userConfigs[ns].dump();
+    return { ...this.configs, dumps };
   }
 
   /** @internal */
@@ -409,8 +464,7 @@ export class SessionClient {
   }
 
   configNotice(): string | null {
-    const g = this.configs.pendingGroups ?? 0;
-    const o = this.configs.pendingCommunities ?? 0;
+    const { communities: o, legacyGroups: g } = userGroupsOtherCounts(this.userConfigs[5]);
     if (!g && !o) return null;
     return `${g ? `${g} group${g > 1 ? 's' : ''}` : ''}${g && o ? ' and ' : ''}${o ? `${o} communit${o > 1 ? 'ies' : 'y'}` : ''} from your account ${g + o > 1 ? 'are' : 'is'} not shown: communities are not supported by this web client yet.`;
   }
@@ -473,12 +527,18 @@ export class SessionClient {
     this.emit();
   }
 
+  private nowSeconds() {
+    return Math.floor(this.net.now() / 1000);
+  }
+
   setDisplayName(name: string) {
-    const trimmed = name.trim().slice(0, 100);
+    // libsession: at most 100 bytes
+    const trimmed = new TextDecoder().decode(utf8Truncate(name.trim(), 100)).trim();
     if (!trimmed) throw new Error('Display name cannot be empty');
     this.account.displayName = trimmed;
-    this.account.profileUpdatedAt = Math.floor(this.net.now() / 1000);
+    this.account.profileUpdatedAt = this.nowSeconds();
     this.markDirty('account');
+    this.withConfig(() => profileSetName(this.userConfigs[2], trimmed, this.account.profileUpdatedAt));
     this.emit();
   }
 
@@ -488,16 +548,18 @@ export class SessionClient {
     const up = await uploadToFileServer(this.net, encrypted);
     await this.vault.putBytes('avatar:me', data);
     this.account.avatar = { url: up.url, key, localId: 'avatar:me', contentType, state: 'ready', uploadedAt: Date.now() };
-    this.account.profileUpdatedAt = Math.floor(this.net.now() / 1000);
+    this.account.profileUpdatedAt = this.nowSeconds();
     this.markDirty('account');
+    this.withConfig(() => profileSetPic(this.userConfigs[2], { url: up.url, key }, this.account.profileUpdatedAt));
     this.emit();
   }
 
   async removeAvatar() {
     this.account.avatar = undefined;
     await this.vault.delete('avatar:me').catch(() => undefined);
-    this.account.profileUpdatedAt = Math.floor(this.net.now() / 1000);
+    this.account.profileUpdatedAt = this.nowSeconds();
     this.markDirty('account');
+    this.withConfig(() => profileSetPic(this.userConfigs[2], null, this.account.profileUpdatedAt));
     this.emit();
   }
 
@@ -511,7 +573,10 @@ export class SessionClient {
     const { encrypted, key } = attachmentEncrypt(this.id.seed, data, AttachmentDomain.PROFILE_PIC);
     const up = await uploadToFileServer(this.net, encrypted);
     this.account.avatar = { ...a, url: up.url, key, uploadedAt: Date.now() };
+    this.account.profileUpdatedAt = this.nowSeconds();
     this.markDirty('account');
+    // session-desktop AvatarReuploadJob: the same picture, uploaded again
+    this.withConfig(() => profileSetReuploadPic(this.userConfigs[2], { url: up.url, key }, this.account.profileUpdatedAt));
   }
 
   /** @internal */
@@ -670,30 +735,49 @@ export class SessionClient {
       const swarm = await this.net.getSwarm(this.sessionId);
       const preferred = swarm[this.pollNodeIdx++ % swarm.length];
       const sizes = maxSizeMap(USER_NAMESPACES);
+      // session-desktop: the TTL of our configs is extended (at most hourly) along with a poll
+      const extend = this.configs.synced && Date.now() - this.lastConfigTtlExtension >= CONFIG_TTL_EXTENSION_INTERVAL ? this.activeConfigHashes() : [];
       const { node, results } = await this.net.swarmBatch(
         this.sessionId,
-        (n: Snode) =>
-          USER_NAMESPACES.map(ns => retrieveRequest(this.id, ns, this.poll.lastHashes[`${n.ed25519}:${ns}`] ?? '', this.net.now(), sizes.get(ns))),
+        (n: Snode) => {
+          const now = this.net.now();
+          const reqs: Array<{ method: string; params: unknown }> = USER_NAMESPACES.map(ns =>
+            retrieveRequest(this.id, ns, this.poll.lastHashes[`${n.ed25519}:${ns}`] ?? '', now, sizes.get(ns))
+          );
+          if (extend.length) reqs.push(expireRequest(this.id, extend, now + TTL.CONFIG, ''));
+          return reqs;
+        },
         { preferred }
       );
       const byNs = new Map<number, Array<RetrievedMessage>>();
+      const configOk = new Set<number>();
+      let configMore = false;
       results.forEach((r, i) => {
+        if (i >= USER_NAMESPACES.length) {
+          if (r.code === 200) this.lastConfigTtlExtension = Date.now();
+          return;
+        }
         const ns = USER_NAMESPACES[i];
         if (r.code !== 200) {
           this.log('warn', `retrieve ns ${ns} returned ${r.code}`);
           return;
         }
         const msgs = ((r.body.messages as Array<RetrievedMessage>) ?? []).filter(m => m && typeof m.hash === 'string' && typeof m.data === 'string');
-        if (r.body.more) more = true;
+        if (r.body.more) {
+          more = true;
+          if (ns !== NS.Default) configMore = true;
+        }
+        if (ns !== NS.Default) configOk.add(ns);
         if (msgs.length) this.poll.lastHashes[`${node.ed25519}:${ns}`] = msgs[msgs.length - 1].hash;
         byNs.set(ns, msgs);
       });
       this.markDirty('poll');
-      // configs first: they carry names, avatars, contacts and read state used by message handling
-      for (const ns of [NS.UserProfile, NS.Contacts, NS.ConvoInfoVolatile, NS.UserGroups]) {
+      // configs first (like session-desktop): they carry profiles, contacts, groups and read state
+      for (const ns of [NS.UserProfile, NS.Contacts, NS.UserGroups, NS.ConvoInfoVolatile] as const) {
         const msgs = byNs.get(ns);
         if (msgs?.length) this.handleConfigMessages(ns, msgs);
       }
+      if (!this.configs.synced && USER_CONFIG_NAMESPACES.every(ns => configOk.has(ns)) && !configMore) this.finishFirstConfigSync();
       const dms = byNs.get(NS.Default) ?? [];
       for (const m of dms) await this.handleSwarmMessage(m);
       await this.groups.pollAll();
@@ -711,154 +795,380 @@ export class SessionClient {
     return more;
   }
 
-  // ===================================================================== configs (read only)
+  // ===================================================================== user configs
+  //
+  // The user configs (libsession: UserProfile, Contacts, ConvoInfoVolatile, UserGroups) are the state
+  // shared by all devices of the account, like session-desktop's libsession wrappers: local changes
+  // are written into them (session-desktop commitConversationAndRefreshWrapper) and pushed
+  // (UserSyncJob); merged changes from other devices are applied locally (receiver/configMessage.ts).
 
-  private handleConfigMessages(ns: number, msgs: Array<RetrievedMessage>) {
-    const now = Date.now();
-    const raw = (this.configs.raw[ns] ?? []).filter(r => r.expiresAt > now);
+  private handleConfigMessages(ns: UserConfigNs, msgs: Array<RetrievedMessage>) {
+    const cfg = this.userConfigs[ns];
+    const before = { seqno: cfg.seqno, data: btEncode(cfg.data) };
+    const input: Array<{ hash: string; data: Uint8Array }> = [];
     for (const m of msgs) {
-      if (!raw.some(r => r.hash === m.hash)) raw.push({ hash: m.hash, data: m.data, expiresAt: m.expiration ?? now + TTL.CONFIG, ts: m.timestamp });
+      try {
+        input.push({ hash: m.hash, data: fromBase64(m.data) });
+      } catch {
+        /* not base64: ignore */
+      }
     }
-    this.configs.raw[ns] = raw.slice(-24);
-    this.markDirty('configs');
-    let parsed: ParsedConfig | null = null;
+    let good: Set<string>;
     try {
-      parsed = parseConfigMessages(
-        this.configs.raw[ns].map(r => ({ hash: r.hash, data: fromBase64(r.data) })),
-        this.id,
-        ns
-      );
+      good = cfg.merge(input);
     } catch (e) {
-      this.log('warn', `config ns ${ns} parse failed: ${(e as Error).message}`);
+      this.log('warn', `config ns ${ns} merge failed: ${(e as Error).message}`);
+      return;
     }
-    if (!parsed) return;
-    if ((this.configs.applied[ns] ?? -1) >= parsed.seqno) return;
-    this.configs.applied[ns] = parsed.seqno;
-    const hashes = new Set(parsed.hashes);
-    const ts = Math.max(0, ...this.configs.raw[ns].filter(r => hashes.has(r.hash)).map(r => r.ts ?? 0));
+    // session-desktop latestUser*EnvelopeTimestamp (from configs pushed by our other devices)
+    const ts = Math.max(0, ...msgs.filter(m => good.has(m.hash) && !this.ownConfigHashes.has(m.hash)).map(m => m.timestamp ?? 0));
     if (ts) (this.configs.latestTs ??= {})[ns] = Math.max(this.configs.latestTs?.[ns] ?? 0, ts);
-    try {
-      if (ns === ConfigNamespace.UserProfile) this.applyUserProfileConfig(parsed);
-      else if (ns === ConfigNamespace.Contacts) this.applyContactsConfig(parsed);
-      else if (ns === ConfigNamespace.ConvoInfoVolatile) this.applyConvoInfoConfig(parsed);
-      else if (ns === ConfigNamespace.UserGroups) this.applyUserGroupsConfig(parsed);
-    } catch (e) {
-      this.log('warn', `config ns ${ns} apply failed: ${(e as Error).message}`);
+    this.markDirty('configs');
+    if (cfg.seqno !== before.seqno || !bytesEqual(btEncode(cfg.data), before.data)) {
+      try {
+        if (ns === 2) this.applyUserProfileConfig();
+        else if (ns === 3) this.applyContactsConfig();
+        else if (ns === 5) this.applyUserGroupsConfig();
+        else this.applyConvoInfoConfig();
+      } catch (e) {
+        this.log('warn', `config ns ${ns} apply failed: ${(e as Error).message}`);
+      }
     }
+    if (cfg.needsPush()) this.schedulePush();
   }
 
-  private applyUserProfileConfig(cfg: ParsedConfig) {
-    const p = readUserProfile(cfg);
-    const prevNts = this.configs.ntsPriority;
-    if (prevNts === undefined ? p.ntsPriority !== 0 : prevNts !== p.ntsPriority) {
-      const nts = this.getOrCreateConvo(this.sessionId);
-      nts.hidden = p.ntsPriority < 0;
-      nts.priority = Math.max(0, p.ntsPriority);
+  /** session-desktop handleUserProfileUpdate */
+  private applyUserProfileConfig() {
+    const p = profileGet(this.userConfigs[2]);
+    const nts = this.getOrCreateConvo(this.sessionId);
+    const hidden = p.ntsPriority < 0;
+    const priority = Math.max(0, p.ntsPriority);
+    const mode: ExpirationMode = p.ntsExpirySeconds > 0 ? 'deleteAfterSend' : 'off';
+    if (nts.hidden !== hidden || nts.priority !== priority || nts.expirationMode !== mode || nts.expirationSeconds !== p.ntsExpirySeconds) {
+      Object.assign(nts, { hidden, priority, expirationMode: mode, expirationSeconds: p.ntsExpirySeconds });
       this.touchConvo(nts);
     }
-    this.configs.ntsPriority = p.ntsPriority;
     const a = this.account;
-    const newer = p.updatedAtSeconds > a.profileUpdatedAt || !a.displayName;
-    if (!newer) return;
-    if (p.name) a.displayName = p.name;
-    if (p.avatarUrl && p.avatarKey) {
-      if (!a.avatar || a.avatar.url !== p.avatarUrl) {
-        a.avatar = { url: p.avatarUrl, key: p.avatarKey, state: 'pending' };
-        void this.downloadAvatar('me');
+    // session-desktop SessionProfileChanges.shouldApplyChange: only a newer profile is applied
+    const newer = p.profileUpdatedSeconds > a.profileUpdatedAt || (!p.profileUpdatedSeconds && !a.profileUpdatedAt);
+    if (newer || !a.displayName) {
+      if (p.name) a.displayName = p.name;
+      if (newer) {
+        if (p.pic) {
+          if (!a.avatar || a.avatar.url !== p.pic.url || !bytesEqual(a.avatar.key, p.pic.key)) {
+            a.avatar = { url: p.pic.url, key: p.pic.key, state: 'pending' };
+            void this.downloadAvatar('me');
+          }
+        } else if (a.avatar) {
+          a.avatar = undefined;
+          void this.vault.delete('avatar:me').catch(() => undefined);
+        }
       }
-    } else if (p.updatedAtSeconds > a.profileUpdatedAt && a.avatar && !p.avatarUrl) {
-      a.avatar = undefined;
-    }
-    a.profileUpdatedAt = Math.max(a.profileUpdatedAt, p.updatedAtSeconds);
-    this.markDirty('account');
-    this.log('info', `profile restored from synced config (name: ${p.name ? 'yes' : 'no'}, avatar: ${p.avatarUrl ? 'yes' : 'no'})`);
+      a.profileUpdatedAt = Math.max(a.profileUpdatedAt, p.profileUpdatedSeconds);
+      this.markDirty('account');
+      this.log('info', `profile from the synced config (name: ${p.name ? 'yes' : 'no'}, picture: ${p.pic ? 'yes' : 'no'})`);
+    } else this.reconcileProfile();
   }
 
-  private applyContactsConfig(cfg: ParsedConfig) {
-    const contacts = readContacts(cfg);
-    const seen: Record<string, number> = {};
-    // the first time a contact shows up in the synced config only non-default values are taken
-    // over, so what was done in this browser (which does not push user configs yet) is not undone
-    const flip = (old: boolean | undefined, now: boolean) => (old === undefined ? now : old !== now);
+  /** Our profile is newer than the synced one (e.g. changed here before configs were synced): write it. */
+  private reconcileProfile() {
+    if (!this.configs.synced) return;
+    const cfg = this.userConfigs[2];
+    const p = profileGet(cfg);
+    const a = this.account;
+    if (a.profileUpdatedAt <= p.profileUpdatedSeconds) return;
+    this.withConfig(() => {
+      let changed = false;
+      if (a.displayName && a.displayName !== p.name) changed = profileSetName(cfg, new TextDecoder().decode(utf8Truncate(a.displayName, 100)), a.profileUpdatedAt) || changed;
+      const pic = a.avatar?.url && a.avatar.key?.length === 32 ? { url: a.avatar.url, key: a.avatar.key } : null;
+      if ((pic?.url ?? '') !== (p.pic?.url ?? '')) changed = profileSetPic(cfg, pic, a.profileUpdatedAt) || changed;
+      return changed;
+    });
+  }
+
+  /** session-desktop handleContactsUpdate */
+  private applyContactsConfig() {
+    const contacts = contactsGetAll(this.userConfigs[3]);
+    const listed = new Set(contacts.map(k => k.id));
+    if (this.configs.synced) {
+      // contacts deleted on another device (session-desktop getContactsToRemoveFromDB)
+      for (const c of [...this.convos.values()]) {
+        if (!isSessionId(c.id) || c.id === this.sessionId || !c.active || listed.has(c.id)) continue;
+        // a conversation just opened here, before anything was sent, stays
+        if (c.id === this.openConvo && !c.approved && !c.approvedMe) continue;
+        this.resetContact(c.id);
+        this.withConfig(() => volatileErase1o1(this.userConfigs[4], c.id));
+      }
+    }
     for (const k of contacts) {
-      if (k.sessionId === this.sessionId || !isSessionId(k.sessionId)) continue;
-      const c = this.getOrCreateConvo(k.sessionId);
-      if (k.profileUpdatedSeconds >= c.profileUpdatedAt || !c.name) {
-        if (k.name) c.name = k.name;
-        if (k.avatarUrl && k.avatarKey && (!c.avatar || c.avatar.url !== k.avatarUrl)) {
-          c.avatar = { url: k.avatarUrl, key: k.avatarKey, state: 'pending' };
-          void this.downloadAvatar(k.sessionId);
-        }
-        c.profileUpdatedAt = Math.max(c.profileUpdatedAt, k.profileUpdatedSeconds);
-      }
-      // Values are applied when they change in the synced config, so changes made in this browser
-      // (which does not push user configs) are not reverted by an older config.
-      const prev = this.configs.contacts[k.sessionId];
-      const nick = k.nickname || undefined;
-      if (prev ? prev.nick !== nick : !!nick) c.nickname = nick;
-      if (flip(prev?.approved, k.approved)) c.approved = k.approved;
-      if (flip(prev?.approvedMe, k.approvedMe)) c.approvedMe = k.approvedMe;
-      const exp = `${k.expirationMode}:${k.expirationSeconds}`;
-      if (flip(prev?.blocked, k.blocked)) c.blocked = k.blocked;
-      if (prev ? prev.priority !== k.priority : k.priority !== 0) {
-        const wasHidden = !!prev && prev.priority < 0;
-        c.priority = Math.max(0, k.priority);
-        if (k.priority < 0) {
-          // like session-desktop: a conversation hidden on another device loses its messages here too
-          if (!wasHidden) this.clearMessagesLocal(c.id);
-          c.hidden = true;
-        } else c.hidden = false;
-      }
-      if (prev ? prev.exp !== exp : k.expirationMode !== 'off') {
-        c.expirationMode = k.expirationMode;
-        c.expirationSeconds = k.expirationSeconds;
-      }
-      this.configs.contacts[k.sessionId] = { blocked: k.blocked, priority: k.priority, exp, approved: k.approved, approvedMe: k.approvedMe, nick };
+      if (k.id === this.sessionId) continue;
+      const c = this.getOrCreateConvo(k.id);
+      const hidden = k.priority < 0;
+      // hidden on another device ("Delete Conversation"): its messages go here too
+      if (hidden && !c.hidden) this.clearMessagesLocal(c.id);
+      Object.assign(c, {
+        nickname: k.nickname || undefined,
+        hidden,
+        priority: Math.max(0, k.priority),
+        approved: k.approved,
+        approvedMe: k.approvedMe,
+        blocked: k.blocked,
+        expirationMode: k.expirationMode,
+        expirationSeconds: k.expirationSeconds,
+      } satisfies Partial<Conversation>);
       if (!c.active && k.createdSeconds) {
         c.active = true;
         if (!this.messages.get(c.id)?.length) c.lastActivity = k.createdSeconds * 1000;
       }
-      seen[k.sessionId] = k.priority;
-    }
-    // contacts deleted on another device ("Delete Contact")
-    for (const id of Object.keys(this.configs.contactPriorities ?? {})) if (!(id in seen)) this.resetContact(id);
-    this.configs.contactPriorities = seen;
-    this.markDirty('convos');
-    this.log('info', `contacts restored from synced config: ${contacts.length}`);
-  }
-
-  private applyConvoInfoConfig(cfg: ParsedConfig) {
-    const oneToOne = btDict(cfg.data.get('1'));
-    if (!oneToOne) return;
-    for (const [rawKey, v] of oneToOne) {
-      if (rawKey.length !== 33) continue;
-      let hex = '';
-      for (let i = 0; i < 33; i++) hex += rawKey.charCodeAt(i).toString(16).padStart(2, '0');
-      const info = btDict(v);
-      if (!info) continue;
-      const c = this.convos.get(hex);
-      if (!c) continue;
-      const r = btInt(info.get('r'));
-      if (r > c.lastReadTs) {
-        c.lastReadTs = r;
-        this.recomputeUnread(c);
+      // their profile, if newer than what we have
+      if (k.profileUpdatedSeconds > c.profileUpdatedAt || (!k.profileUpdatedSeconds && !c.profileUpdatedAt) || !c.name) {
+        if (k.name) c.name = k.name;
+        if (k.pic) {
+          if (!c.avatar || c.avatar.url !== k.pic.url || !bytesEqual(c.avatar.key, k.pic.key)) {
+            c.avatar = { url: k.pic.url, key: k.pic.key, state: 'pending' };
+            void this.downloadAvatar(k.id);
+          }
+        } else if (k.profileUpdatedSeconds > c.profileUpdatedAt && c.avatar) {
+          c.avatar = undefined;
+          void this.vault.delete(`avatar:${k.id}`).catch(() => undefined);
+        }
+        c.profileUpdatedAt = Math.max(c.profileUpdatedAt, k.profileUpdatedSeconds);
       }
+      this.touchConvo(c);
     }
-    this.markDirty('convos');
+    this.log('info', `contacts from the synced config: ${contacts.length}`);
   }
 
-  private applyUserGroupsConfig(cfg: ParsedConfig) {
-    const communities = btDict(cfg.data.get('o'));
-    let nComm = 0;
-    if (communities) for (const v of communities.values()) nComm += btDict(btDict(v)?.get('R'))?.size ?? 0;
-    const declined = new Set(this.configs.declinedGroups ?? []);
-    this.groups.restoreFromUserGroups(readUserGroups(cfg.data).filter(e => !declined.has(e.id)));
-    this.configs.pendingGroups = 0;
-    this.configs.pendingCommunities = nComm;
+  /** session-desktop handleConvoInfoVolatileUpdate: read positions and "Mark unread" */
+  private applyConvoInfoConfig() {
+    const cfg = this.userConfigs[4];
+    for (const v of [...volatileGetAll1o1(cfg), ...volatileGetAllGroups(cfg)]) {
+      const c = this.convos.get(v.id);
+      if (!c) continue;
+      let changed = false;
+      if (v.lastReadMs > c.lastReadTs) {
+        c.lastReadTs = v.lastReadMs;
+        this.recomputeUnread(c);
+        changed = true;
+      }
+      if (!!c.markedUnread !== v.unread) {
+        c.markedUnread = v.unread;
+        changed = true;
+      }
+      if (changed) this.touchConvo(c);
+    }
+  }
+
+  /** session-desktop handleGroupUpdate (03 groups) */
+  private applyUserGroupsConfig() {
+    const cfg = this.userConfigs[5];
+    // what a merge can bring back of a group that was erased on another device
+    let changed = false;
+    for (const g of userGroupsGetAll(cfg)) if (isErasedGroupStub(g)) changed = userGroupsErase(cfg, g.id) || changed;
+    if (changed) this.configChanged();
+    this.groups.applyUserGroups(userGroupsGetAll(cfg), !!this.configs.synced);
+  }
+
+  /** First complete fetch of the configs: from now on local changes are pushed; local-only data is added. */
+  private finishFirstConfigSync() {
+    this.configs.synced = true;
     this.markDirty('configs');
+    const cfg = this.userConfigs;
+    this.withConfig(() => {
+      let changed = false;
+      const p = profileGet(cfg[2]);
+      const a = this.account;
+      // a profile set in this browser that the synced profile does not have
+      if (a.displayName && (!p.name || a.profileUpdatedAt > p.profileUpdatedSeconds) && a.displayName !== p.name) {
+        changed = profileSetName(cfg[2], new TextDecoder().decode(utf8Truncate(a.displayName, 100)), a.profileUpdatedAt || this.nowSeconds()) || changed;
+      }
+      if (a.avatar?.url && a.avatar.key?.length === 32 && (!p.pic || a.profileUpdatedAt > p.profileUpdatedSeconds) && a.avatar.url !== p.pic?.url) {
+        changed = profileSetPic(cfg[2], { url: a.avatar.url, key: a.avatar.key }, a.profileUpdatedAt || this.nowSeconds()) || changed;
+      }
+      for (const c of this.convos.values()) changed = this.syncConvoToConfigs(c) || changed;
+      for (const g of this.groups.all()) if (!userGroupsGet(cfg[5], g.id)) changed = this.writeGroupToConfig(g) || changed;
+      return changed;
+    });
+    this.log('info', 'user configs synced');
   }
 
-  /** @internal */
+  /** something is waiting to be pushed to the user configs */
+  needsConfigPush(): boolean {
+    return this.configSyncQueue.size > 0 || USER_CONFIG_NAMESPACES.some(ns => this.userConfigs[ns].needsPush());
+  }
+
+  private activeConfigHashes(): Array<string> {
+    return [...new Set(USER_CONFIG_NAMESPACES.flatMap(ns => this.userConfigs[ns].activeHashes()))];
+  }
+
+  /** Runs a change to the user configs (once they are synced) and pushes the result. */
+  private withConfig(fn: () => boolean) {
+    if (!this.configs.synced) return;
+    try {
+      if (fn()) this.configChanged();
+    } catch (e) {
+      this.log('warn', `config update failed: ${(e as Error).message}`);
+    }
+  }
+
+  private configChanged() {
+    this.markDirty('configs');
+    this.schedulePush();
+  }
+
+  private queueConfigSync(id: string) {
+    if (!this.configs.synced) return;
+    this.configSyncQueue.add(id);
+    if (!this.configSyncTimer) this.configSyncTimer = setTimeout(() => this.flushConfigSync(), 0);
+  }
+
+  /** @internal writes the queued conversation changes into the user configs */
+  flushConfigSync() {
+    if (this.configSyncTimer) clearTimeout(this.configSyncTimer);
+    this.configSyncTimer = null;
+    const ids = [...this.configSyncQueue];
+    this.configSyncQueue.clear();
+    this.withConfig(() => {
+      let changed = false;
+      for (const id of ids) {
+        const c = this.convos.get(id);
+        if (c) changed = this.syncConvoToConfigs(c) || changed;
+      }
+      return changed;
+    });
+  }
+
+  /** session-desktop insertContactFromDBIntoWrapperAndRefresh / insertConvoFromDBIntoWrapperAndRefresh / ... */
+  private syncConvoToConfigs(c: Conversation): boolean {
+    const cfg = this.userConfigs;
+    const nowMs = Date.now();
+    let changed = false;
+    if (c.id === this.sessionId) {
+      changed = profileSetNtsPriority(cfg[2], c.hidden ? -1 : c.priority) || changed;
+      changed = profileSetNtsExpiry(cfg[2], c.expirationMode === 'deleteAfterSend' ? c.expirationSeconds : 0) || changed;
+      changed = volatileSet1o1(cfg[4], c.id, c.lastReadTs, !!c.markedUnread, nowMs) || changed;
+    } else if (isSessionId(c.id)) {
+      // session-desktop isContactToStoreInWrapper: every 1:1 conversation that was started or had messages
+      if (!c.active) return false;
+      changed =
+        contactsSet(
+          cfg[3],
+          {
+            id: c.id,
+            name: c.name,
+            nickname: c.nickname ? new TextDecoder().decode(utf8Truncate(c.nickname, 100)) : undefined,
+            approved: c.approved,
+            approvedMe: c.approvedMe,
+            blocked: c.blocked,
+            priority: c.hidden ? -1 : c.priority,
+            expirationMode: c.expirationMode,
+            expirationSeconds: c.expirationSeconds,
+            profileUpdatedSeconds: c.profileUpdatedAt,
+            pic: c.avatar?.url && c.avatar.key?.length === 32 ? { url: c.avatar.url, key: c.avatar.key } : null,
+          },
+          this.nowSeconds()
+        ) || changed;
+      changed = volatileSet1o1(cfg[4], c.id, c.lastReadTs, !!c.markedUnread, nowMs) || changed;
+    } else if (isGroupId(c.id) && this.groups.get(c.id)) {
+      // for groups only the priority comes from the conversation (session-desktop)
+      if (userGroupsGet(cfg[5], c.id)) changed = userGroupsSet(cfg[5], { id: c.id, priority: c.priority }) || changed;
+      if (c.active) changed = volatileSetGroup(cfg[4], c.id, c.lastReadTs, !!c.markedUnread, nowMs) || changed;
+    }
+    return changed;
+  }
+
+  private writeGroupToConfig(g: GroupState): boolean {
+    const cfg = this.userConfigs[5];
+    const c = this.convos.get(g.id);
+    let changed = userGroupsSet(cfg, {
+      id: g.id,
+      name: g.info?.name ?? g.name ?? c?.name,
+      joinedSeconds: Math.floor(g.joinedAt / 1000),
+      invitePending: g.invitePending,
+      secretKey: g.adminSeed ? sodium().crypto_sign_seed_keypair(g.adminSeed).privateKey : undefined,
+      authData: g.authData,
+      priority: c?.priority ?? 0,
+    });
+    if (g.destroyed) changed = userGroupsMarkDestroyed(cfg, g.id) || changed;
+    else if (g.kicked) changed = userGroupsMarkKicked(cfg, g.id) || changed;
+    return changed;
+  }
+
+  /** @internal UserGroups changes made by the group manager (session-desktop UserGroupsWrapperActions) */
+  configGroups(fn: (cfg: UserConfig) => boolean) {
+    this.withConfig(() => fn(this.userConfigs[5]));
+  }
+
+  /** @internal a group left, deleted or declined: removed from UserGroups and ConvoInfoVolatile */
+  configForgetGroup(groupId: string) {
+    this.withConfig(() => {
+      const a = userGroupsErase(this.userConfigs[5], groupId);
+      const b = volatileEraseGroup(this.userConfigs[4], groupId);
+      return a || b;
+    });
+  }
+
+  private schedulePush(delayMs = 1500) {
+    if (!this.configs.synced || this.stopped || this.pushTimer) return;
+    this.pushTimer = setTimeout(() => {
+      this.pushTimer = null;
+      void this.pushConfigs();
+    }, delayMs);
+  }
+
+  /**
+   * session-desktop UserSyncJob: stores the changed user configs in our swarm (one `sequence`
+   * request) and deletes the config messages they replace, then confirms what was stored.
+   */
+  async pushConfigs(): Promise<void> {
+    if (this.pushing) return this.pushing;
+    if (!this.configs.synced) return;
+    this.flushConfigSync();
+    const pending = USER_CONFIG_NAMESPACES.filter(ns => this.userConfigs[ns].needsPush());
+    if (!pending.length) return;
+    this.pushing = (async () => {
+      const pushes = pending.map(ns => ({ ns, ...this.userConfigs[ns].push() }));
+      const obsolete = [...new Set(pushes.flatMap(p => p.obsolete))];
+      this.markDirty('configs');
+      try {
+        const { results } = await this.net.swarmBatch(
+          this.sessionId,
+          () => {
+            const now = this.net.now();
+            const reqs: Array<{ method: string; params: unknown }> = pushes.flatMap(p => p.messages.map(m => storeOwnRequest(this.id, p.ns, m, TTL.CONFIG, now)));
+            if (obsolete.length) reqs.push(deleteHashesRequest(this.id, obsolete));
+            return reqs;
+          },
+          { method: 'sequence' }
+        );
+        let i = 0;
+        let failed = false;
+        for (const p of pushes) {
+          const hashes = results.slice(i, i + p.messages.length).map(r => (r?.code === 200 && typeof r.body?.hash === 'string' ? r.body.hash : null));
+          i += p.messages.length;
+          if (hashes.length === p.messages.length && hashes.every(h => h)) {
+            this.userConfigs[p.ns].confirmPushed(p.seqno, hashes as Array<string>);
+            for (const h of hashes as Array<string>) this.ownConfigHashes.add(h);
+          } else failed = true;
+        }
+        if (failed) throw new Error('not all config messages were stored');
+        this.pushFailures = 0;
+        this.log('info', `pushed user configs ${pushes.map(p => `${p.ns}#${p.seqno}`).join(', ')}`);
+      } catch (e) {
+        // the replaced messages are deleted with the next push instead
+        for (const p of pushes) for (const h of p.obsolete) this.userConfigs[p.ns].old.add(h);
+        this.pushFailures++;
+        this.log('warn', `config push failed: ${(e as Error).message}`);
+      } finally {
+        this.markDirty('configs');
+      }
+    })().finally(() => {
+      this.pushing = null;
+      if (USER_CONFIG_NAMESPACES.some(ns => this.userConfigs[ns].needsPush())) this.schedulePush(this.pushFailures ? Math.min(60_000, 5000 * this.pushFailures) : 1500);
+    });
+    return this.pushing;
+  }
+
   recomputeUnread(c: Conversation) {
     const msgs = this.messages.get(c.id) ?? [];
     c.unread = msgs.filter(m => !m.outgoing && !m.deleted && m.sentAt > c.lastReadTs && m.kind === 'visible').length;
@@ -1587,22 +1897,6 @@ export class SessionClient {
     }
   }
 
-  /** @internal a group left, deleted or declined here: an older synced UserGroups config must not bring it back */
-  rememberRemovedGroup(groupId: string) {
-    const list = (this.configs.declinedGroups ??= []);
-    if (!list.includes(groupId)) list.push(groupId);
-    this.markDirty('configs');
-  }
-
-  /** @internal we were invited (again) to a group we had removed */
-  forgetRemovedGroup(groupId: string) {
-    const list = this.configs.declinedGroups;
-    if (list?.includes(groupId)) {
-      this.configs.declinedGroups = list.filter(x => x !== groupId);
-      this.markDirty('configs');
-    }
-  }
-
   /** Hide Note to Self from the conversation list (it comes back when it is used). */
   setHidden(convoId: string, hidden: boolean) {
     const c = this.convos.get(convoId);
@@ -1656,11 +1950,13 @@ export class SessionClient {
    * recent synced Contacts config no longer has (or has hidden) was deleted on another device.
    */
   private shouldDropPrivateMessage(convoId: string, sentAt: number): boolean {
-    const latest = this.configs.latestTs?.[NS.Contacts];
+    const nts = convoId === this.sessionId;
+    const latest = this.configs.latestTs?.[nts ? NS.UserProfile : NS.Contacts];
     if (!latest || !sentAt || sentAt > latest - 2 * 60_000) return false;
-    if (!isSessionId(convoId) || convoId === this.sessionId || !this.configs.contactPriorities) return false;
-    const priority = this.configs.contactPriorities[convoId];
-    return priority === undefined || priority < 0;
+    if (nts) return profileGet(this.userConfigs[2]).ntsPriority < 0;
+    if (!isSessionId(convoId)) return false;
+    const k = contactsGet(this.userConfigs[3], convoId);
+    return !k || k.priority < 0;
   }
 
   setBlocked(convoId: string, blocked: boolean) {
@@ -1672,7 +1968,8 @@ export class SessionClient {
 
   setNickname(convoId: string, nickname: string) {
     const c = this.getOrCreateConvo(convoId);
-    c.nickname = nickname.trim().slice(0, 100) || undefined;
+    // libsession: at most 100 bytes
+    c.nickname = new TextDecoder().decode(utf8Truncate(nickname.trim(), 100)).trim() || undefined;
     this.touchConvo(c);
     this.emit();
   }
@@ -1720,6 +2017,12 @@ export class SessionClient {
     if (!isSessionId(convoId) || convoId === this.sessionId) return;
     void this.removeFromOurSwarm(this.swarmHashesOf(convoId));
     this.resetContact(convoId);
+    // session-desktop removeContactFromWrapper (Contacts and ConvoInfoVolatile)
+    this.withConfig(() => {
+      const a = contactsErase(this.userConfigs[3], convoId);
+      const b = volatileErase1o1(this.userConfigs[4], convoId);
+      return a || b;
+    });
     this.emit();
   }
 

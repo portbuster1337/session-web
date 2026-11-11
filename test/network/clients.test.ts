@@ -107,10 +107,23 @@ test('full client flow: request, accept, reply, media, reactions, profiles, rest
   await waitFor('approvedMe at alice', () => alice.convos.get(bob.sessionId)?.approvedMe);
   await waitFor('reaction at alice', () => sentText.reactions?.['👍']?.includes(bob.sessionId));
 
+  // Alice's settings that live in the synced user configs
+  alice.setNickname(bob.sessionId, 'Bobby');
+  alice.setPinned(bob.sessionId, true);
+  await alice.pushConfigs();
+  await waitFor('configs pushed', () => !alice.needsConfigPush());
+
   // Sign in on a "new browser" with Alice's recovery password: history comes back from the swarm
   const restored = await newClient(seedFromMnemonic(mnemonicA), undefined, true);
   assert.equal(restored.sessionId, alice.sessionId);
   await waitFor('restore finished', () => !restored.restoring && restored.netStatus === 'online');
+  // profile, picture and contact settings come from the user configs pushed by the first browser
+  await waitFor('display name restored', () => restored.account.displayName === 'Alice Web');
+  await waitFor('avatar restored', () => restored.account.avatar?.state === 'ready');
+  assert.deepEqual(await restored.getAvatarBytes('me'), PNG);
+  await waitFor('nickname restored', () => restored.convos.get(bob.sessionId)?.nickname === 'Bobby');
+  assert.equal(restored.convos.get(bob.sessionId)?.priority, 1, 'pinned');
+  assert.equal(restored.isFriend(bob.sessionId), true);
   const history = await waitFor('history restored', () => {
     const msgs = restored.getMessages(bob.sessionId);
     return msgs.some(m => m.body === 'Hi Alice!') && msgs.some(m => m.body === 'a photo' && m.outgoing) ? msgs : null;
@@ -118,7 +131,11 @@ test('full client flow: request, accept, reply, media, reactions, profiles, rest
   const restoredPhoto = history.find(m => m.body === 'a photo')!;
   await waitFor('restored photo downloaded', () => restoredPhoto.attachments[0]?.state === 'ready');
   assert.deepEqual(await restored.getAttachmentBytes(restoredPhoto.attachments[0].id), PNG);
-  assert.equal(restored.displayName(bob.sessionId), 'Bob Web');
+  assert.equal(restored.displayName(bob.sessionId), 'Bobby');
+  // and a change on the new browser reaches the first one
+  restored.setBlocked(bob.sessionId, true);
+  await restored.pushConfigs();
+  await waitFor('block synced to the first browser', () => alice.convos.get(bob.sessionId)?.blocked === true);
   console.log(
     'restored conversation:',
     history.map(m => `${m.outgoing ? 'me' : 'bob'}: ${m.body ?? ''}${m.attachments.length ? ` [${m.attachments[0].contentType}]` : ''}`).join(' | ')

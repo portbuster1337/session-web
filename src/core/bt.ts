@@ -19,7 +19,8 @@ export function latin1ToBytes(s: string): Uint8Array {
   return out;
 }
 
-export function btDecode(data: Uint8Array): BtValue {
+/** `sortedKeys`: reject dicts whose keys are not strictly increasing (as libsession's config parser does) */
+export function btDecode(data: Uint8Array, opts: { sortedKeys?: boolean } = {}): BtValue {
   let pos = 0;
   const readInt = (end: number): number => {
     const s = latin1(data.subarray(pos, end));
@@ -51,11 +52,15 @@ export function btDecode(data: Uint8Array): BtValue {
     if (c === 0x64 /* d */) {
       pos++;
       const out: BtDict = new Map();
+      let prev: string | null = null;
       while (data[pos] !== 0x65) {
         if (pos >= data.length) throw new BtError('unterminated bt dict');
         const k = parse(depth + 1);
         if (!(k instanceof Uint8Array)) throw new BtError('bt dict key is not a string');
-        out.set(latin1(k), parse(depth + 1));
+        const key = latin1(k);
+        if (opts.sortedKeys && prev !== null && key <= prev) throw new BtError('bt dict keys are not correctly ordered');
+        prev = key;
+        out.set(key, parse(depth + 1));
       }
       pos++;
       return out;

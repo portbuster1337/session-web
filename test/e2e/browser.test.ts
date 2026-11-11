@@ -464,7 +464,7 @@ test(
       assert.deepEqual(await imageSize(alice.locator('.msg-row.out', { hasText: 'a photo' }).locator('.att-image img')), { w: 320, h: 240 });
     });
 
-    await step('sign in on a new browser with the recovery password: chats, media and reactions come back', async () => {
+    await step('sign in on a new browser with the recovery password: profile, contacts, groups, chats, media and reactions come back', async () => {
       const restored = await openBrowser('alice-restored');
       await restored.getByRole('button', { name: 'I have an account' }).click();
       await restored.getByTestId('recovery-input').fill(a.mnemonic);
@@ -475,13 +475,17 @@ test(
       await restored.getByRole('button', { name: 'Sign in' }).click();
       await restored.locator('.sidebar').waitFor();
       await restored.locator('.banner.info').waitFor({ state: 'hidden', timeout: NET });
-      // this web client does not push user configs yet, so a browser-made account has no synced name to restore
-      const nameDialog = restored.getByRole('dialog', { name: 'Pick your display name' });
-      if (await nameDialog.waitFor({ timeout: 10_000 }).then(() => true, () => false)) {
-        await nameDialog.getByPlaceholder('Display name').fill('Alice Web');
-        await nameDialog.getByRole('button', { name: 'Save' }).click();
-        await nameDialog.waitFor({ state: 'hidden' });
-      }
+      // name, picture, contacts (incl. blocked ones) and groups come from the user configs that the
+      // first browser pushed, so there is nothing to set up again
+      await restored.waitForTimeout(1500);
+      assert.equal(await restored.getByRole('dialog', { name: 'Pick your display name' }).count(), 0, 'no need to pick a name again');
+      await imageSize(restored.locator('.sidebar-header .avatar img'));
+      await restored.locator('.convo-row', { hasText: 'Web Group' }).waitFor({ timeout: NET });
+      await restored.getByRole('button', { name: 'Settings' }).first().click();
+      assert.equal(await restored.getByTestId('display-name').inputValue(), 'Alice Web');
+      await restored.locator('.settings-nav button', { hasText: 'Security' }).click();
+      await restored.getByTestId('blocked-contacts').getByText('Carol Web').waitFor({ timeout: NET });
+      await restored.keyboard.press('Escape');
       await convoRow(restored, b.id).click({ timeout: NET });
       await title(restored, 'Bob Web').waitFor({ timeout: NET });
       await message(restored, 'Hi Alice!').waitFor({ timeout: NET });

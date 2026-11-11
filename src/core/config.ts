@@ -74,7 +74,7 @@ function stripLeadingZeros(b: Uint8Array): Uint8Array {
 }
 
 /** Undo the legacy protobuf wrapping (WebSocketMessage > Envelope > sealed Content.sharedConfig). */
-function tryUnwrapProtobuf(data: Uint8Array, us: Identity, ns: number): Uint8Array | null {
+export function tryUnwrapProtobuf(data: Uint8Array, us: Identity, ns: number): Uint8Array | null {
   try {
     const ws = WebSocketProtos.WebSocketMessage.decode(data);
     if (ws.type !== WebSocketProtos.WebSocketMessage.Type.REQUEST || !ws.request?.body) return null;
