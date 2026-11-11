@@ -3,11 +3,14 @@ import type { SessionClient } from '../client/client';
 import type { Message, OutgoingFile } from '../client/types';
 import { formatTimerShort } from '../client/types';
 import { prepareFile, type PreparedFile, isImage, isVideo, MAX_ATTACHMENT_BYTES } from '../client/media';
-import { Avatar, Confirm, Spinner, toast } from './components';
+import { Avatar, Spinner, confirmDialog, toast } from './components';
 import { useClient } from './hooks';
 import { MessageItem, SystemMessage, Lightbox, type LightboxItem } from './message';
 import { ConversationSettings, ForwardDialog } from './dialogs';
-import { formatBytes, formatDay, isGroup, snippetFor } from './util';
+import { acceptRequest, showDeclineDialog, showUnblockDialog } from './actions';
+import { previewText } from './systemText';
+import { t, tStripped } from './strings';
+import { formatBytes, formatDay, isGroup } from './util';
 import { ArrowLeft, EllipsisVertical, FileText, Mic, Paperclip, SendHorizontal, Timer, Trash2, X } from './icons';
 
 export function ConversationView(props: { client: SessionClient; convoId: string; onBack: () => void; onClosed: () => void }) {
@@ -27,10 +30,10 @@ export function ConversationView(props: { client: SessionClient; convoId: string
   const stick = useRef(true);
   const composerRef = useRef<{ addFiles: (f: Array<File>) => void } | null>(null);
 
-  // mark as read while visible
+  // mark as read while visible (also clears "Mark unread")
   useEffect(() => {
     const visible = document.visibilityState === 'visible';
-    if (visible && convo.unread) client.markRead(convoId);
+    if (visible && (convo.unread || convo.markedUnread)) client.markRead(convoId);
   });
   useEffect(() => {
     const onVis = () => document.visibilityState === 'visible' && client.markRead(convoId);
@@ -43,24 +46,28 @@ export function ConversationView(props: { client: SessionClient; convoId: string
     if (el && stick.current) el.scrollTop = el.scrollHeight;
   });
 
+  const incoming = client.isIncomingRequest(convoId);
+  const outgoing = client.isOutgoingRequest(convoId);
+  const blocked = convo.blocked;
   const shown = msgs.slice(-limit);
   const title = client.displayName(convoId);
-  const subtitle =
-    convoId === client.sessionId
-      ? 'Note to Self'
-      : group
-        ? `${gInfo?.members ?? 0} member${gInfo?.members === 1 ? '' : 's'}${gInfo?.admin ? ' · you are an admin' : ''}`
-        : client.isTyping(convoId)
-          ? 'typing…'
-          : convo.nickname && convo.name
-            ? convo.name
-            : '';
-  const isRequest = !convo.approved;
-  const canSend = !isRequest && !convo.blocked && !(gInfo && (gInfo.kicked || gInfo.destroyed || gInfo.pending));
+  // like session-desktop, no subtitle (and no settings for outgoing requests) while a request is pending
+  const showSubtitle = !incoming && !outgoing && !blocked;
+  const subtitle = !showSubtitle
+    ? ''
+    : group
+      ? `${gInfo?.members ?? 0} member${gInfo?.members === 1 ? '' : 's'}${gInfo?.admin ? ' · you are an admin' : ''}`
+      : client.isTyping(convoId)
+        ? 'typing…'
+        : convo.nickname && convo.name
+          ? convo.name
+          : '';
+  const canWrite = !(gInfo && (gInfo.kicked || gInfo.destroyed));
+  const canAttach = client.canSendAttachments(convoId);
 
   const mediaItems = useMemo(() => {
     const items: Array<LightboxItem> = [];
-    for (const m of msgs) for (const a of m.attachments) if ((isImage(a.contentType) || isVideo(a.contentType)) && a.flags !== 1) items.push({ message: m, attachment: a });
+    for (const m of msgs) for (const a of m.attachments) if ((isImage(a.contentType) || isVideo(a.contentType)) && a.flags !== 1 && a.local) items.push({ message: m, attachment: a });
     return items;
   }, [client.version, convoId]);
 
@@ -68,7 +75,7 @@ export function ConversationView(props: { client: SessionClient; convoId: string
     <section
       class={`conversation ${dragging ? 'dragging' : ''}`}
       onDragOver={e => {
-        if (!canSend) return;
+        if (!canWrite || blocked) return;
         e.preventDefault();
         setDragging(true);
       }}
@@ -78,7 +85,7 @@ export function ConversationView(props: { client: SessionClient; convoId: string
       onDrop={e => {
         e.preventDefault();
         setDragging(false);
-        if (!canSend) return;
+        if (!canWrite || blocked) return;
         const files = [...(e.dataTransfer?.files ?? [])];
         if (files.length) composerRef.current?.addFiles(files);
       }}
@@ -89,17 +96,21 @@ export function ConversationView(props: { client: SessionClient; convoId: string
         </button>
         <Avatar client={client} id={convoId} name={title} size={38} />
         <div class="convo-title">
-          <div class="name">{title}</div>
+          <div class="name" data-testid="conversation-title">
+            {title}
+          </div>
           {subtitle && <div class="muted small">{subtitle}</div>}
         </div>
-        {convo.expirationMode !== 'off' && (
+        {showSubtitle && convo.expirationMode !== 'off' && (
           <span class="pill" title={`Disappearing messages: ${convo.expirationMode === 'deleteAfterRead' ? 'after read' : 'after send'}`}>
             <Timer size={14} /> {formatTimerShort(convo.expirationSeconds)}
           </span>
         )}
-        <button class="icon-btn" aria-label="Conversation settings" title="Settings" onClick={() => setShowSettings(true)}>
-          <EllipsisVertical size={22} />
-        </button>
+        {!outgoing && (
+          <button class="icon-btn" aria-label="Conversation settings" title="Settings" onClick={() => setShowSettings(true)}>
+            <EllipsisVertical size={22} />
+          </button>
+        )}
       </header>
       <div
         class="messages"
@@ -114,16 +125,13 @@ export function ConversationView(props: { client: SessionClient; convoId: string
             Load earlier messages
           </button>
         )}
-        {convoId === client.sessionId && msgs.length === 0 && <div class="notice">Messages you send here are synced to your other devices.</div>}
-        {!group && convoId !== client.sessionId && !convo.approvedMe && convo.approved && msgs.some(m => m.outgoing) && (
-          <div class="notice">Your messages will appear as a message request until {title} replies.</div>
-        )}
+        <EmptyNotice client={client} convoId={convoId} />
         {shown.map((m, i) => {
           const prev = shown[i - 1];
           const newDay = !prev || new Date(prev.sentAt).toDateString() !== new Date(m.sentAt).toDateString();
           const grouped = !!prev && !newDay && prev.author === m.author && prev.kind === 'visible' && m.sentAt - prev.sentAt < 3 * 60000;
           return (
-            <div key={m.id}>
+            <div key={m.id} class="msg-wrap">
               {newDay && <div class="day-sep">{formatDay(m.sentAt)}</div>}
               {m.kind === 'visible' || m.kind === 'community-invite' ? (
                 <MessageItem
@@ -152,30 +160,38 @@ export function ConversationView(props: { client: SessionClient; convoId: string
           </div>
         )}
       </div>
-      {isRequest ? (
-        <RequestBar client={client} convoId={convoId} onDone={props.onClosed} />
-      ) : convo.blocked ? (
-        <div class="request-bar">
-          <span>You blocked {title}.</span>
-          <button class="btn outline" onClick={() => client.setBlocked(convoId, false)}>
-            Unblock
-          </button>
-        </div>
-      ) : gInfo && (gInfo.kicked || gInfo.destroyed) ? (
-        <div class="request-bar">
-          <span>{gInfo.destroyed ? 'This group was deleted.' : 'You are no longer a member of this group.'}</span>
+      <RequestBar client={client} convoId={convoId} onGone={props.onClosed} />
+      {!canWrite ? (
+        <div class="request-bar column">
+          <p class="muted small">{gInfo?.destroyed ? t('groupDeletedMemberDescription', { group_name: title }) : t('groupRemovedYou', { group_name: title })}</p>
           <button
-            class="btn outline"
-            onClick={() => {
-              void client.groups.leaveGroup(convoId);
-              props.onClosed();
-            }}
+            class="btn danger"
+            onClick={() =>
+              confirmDialog({
+                title: 'Delete Group',
+                text: t('groupDeleteDescriptionMember', { group_name: title }),
+                confirm: 'Delete Group',
+                danger: true,
+                onConfirm: () => {
+                  props.onClosed();
+                  void client.groups.leaveGroup(convoId);
+                },
+              })
+            }
           >
-            Delete group
+            Delete Group
           </button>
         </div>
       ) : (
-        <Composer client={client} convoId={convoId} quote={quote} onClearQuote={() => setQuote(null)} disabled={!canSend} apiRef={composerRef} />
+        <Composer
+          client={client}
+          convoId={convoId}
+          quote={quote}
+          onClearQuote={() => setQuote(null)}
+          blocked={blocked}
+          canAttach={canAttach}
+          apiRef={composerRef}
+        />
       )}
       {dragging && <div class="drop-overlay">Drop files to attach</div>}
       {showSettings && <ConversationSettings client={client} convoId={convoId} onClose={() => setShowSettings(false)} onClosed={props.onClosed} />}
@@ -185,55 +201,79 @@ export function ConversationView(props: { client: SessionClient; convoId: string
   );
 }
 
-function RequestBar(props: { client: SessionClient; convoId: string; onDone: () => void }) {
+/** session-desktop NoMessageInConversation / InvitedToGroup (SubtleNotification.tsx) */
+function EmptyNotice(props: { client: SessionClient; convoId: string }) {
   const { client, convoId } = props;
-  const [confirmBlock, setConfirmBlock] = useState(false);
-  const group = isGroup(convoId);
-  const inviter = group ? client.groups.get(convoId)?.invitedBy : convoId;
+  if (client.getMessages(convoId).length) return null;
+  const name = client.displayName(convoId);
+  let text;
+  let testId = 'empty-conversation-control-message';
+  if (isGroup(convoId)) {
+    const g = client.groups.get(convoId);
+    if (g?.invitePending) {
+      testId = 'group-invite-control-message';
+      const admin = !!g.adminSeed;
+      const inviter = g.invitedBy;
+      text = inviter
+        ? t(admin ? 'groupInviteReinvite' : 'messageRequestGroupInvite', { name: client.authorName(inviter), group_name: name })
+        : admin
+          ? t('groupInviteReinviteYou', { group_name: name })
+          : t('groupInviteYou');
+    } else if (g?.destroyed) text = t('groupDeletedMemberDescription', { group_name: name });
+    else if (g?.kicked) text = t('groupRemovedYou', { group_name: name });
+    else text = t('groupNoMessages', { group_name: name });
+  } else if (convoId === client.sessionId) {
+    text = t('noteToSelfEmpty');
+  } else if (client.isIncomingRequest(convoId)) {
+    return null;
+  } else {
+    text = t('groupNoMessages', { group_name: name });
+  }
   return (
-    <div class="request-bar column">
-      <p class="muted small">
-        {group
-          ? `${inviter ? client.authorName(inviter) : 'Someone'} invited you to this group. Accept to join and see its messages.`
-          : 'This person is not in your contacts. Their media is not downloaded until you accept. Replying also accepts the request.'}
-      </p>
+    <div class="notice" data-testid={testId}>
+      {text}
+    </div>
+  );
+}
+
+/** session-desktop ConversationMessageRequestButtons */
+function RequestBar(props: { client: SessionClient; convoId: string; onGone: () => void }) {
+  const { client, convoId } = props;
+  const group = isGroup(convoId);
+  const incoming = client.isIncomingRequest(convoId);
+  const outgoing = client.isOutgoingRequest(convoId);
+  if (client.isFriend(convoId) || (group && !client.groups.get(convoId)?.invitePending) || (!incoming && !outgoing)) return null;
+  const msgs = client.getMessages(convoId);
+  if (!incoming) {
+    // outgoing request: we can only send text until they accept
+    if (group || msgs.some(m => !m.outgoing && m.kind === 'visible')) return null;
+    return (
+      <div class="request-bar">
+        <p class="muted small" data-testid="outgoing-request-explanation">
+          {t('messageRequestPendingDescription')}
+        </p>
+      </div>
+    );
+  }
+  const explanation = group ? t('messageRequestGroupInviteDescription') : msgs.some(m => m.outgoing) ? null : t('messageRequestsAcceptDescription');
+  return (
+    <div class="request-bar column" data-testid="message-request-bar">
+      <button class="link-btn danger-text block-link" data-testid="decline-and-block-message-request" onClick={() => showDeclineDialog(client, convoId, true, props.onGone)}>
+        Block
+      </button>
+      {explanation && (
+        <p class="muted small" data-testid={group ? 'group-request-explanation' : 'conversation-request-explanation'}>
+          {explanation}
+        </p>
+      )}
       <div class="row-center">
-        <button
-          class="btn primary"
-          onClick={() =>
-            void client.acceptRequest(convoId).catch(e => {
-              toast((e as Error).message, 'error');
-            })
-          }
-        >
+        <button class="btn primary" data-testid="accept-message-request" onClick={() => acceptRequest(client, convoId)}>
           Accept
         </button>
-        <button
-          class="btn outline"
-          onClick={() => {
-            client.declineRequest(convoId);
-            props.onDone();
-          }}
-        >
-          {group ? 'Decline' : 'Delete'}
-        </button>
-        <button class="btn danger-outline" onClick={() => setConfirmBlock(true)}>
-          Block
+        <button class="btn danger" data-testid="delete-message-request" onClick={() => showDeclineDialog(client, convoId, false, props.onGone)}>
+          Delete
         </button>
       </div>
-      {confirmBlock && (
-        <Confirm
-          title="Block?"
-          text="You will no longer receive messages or invites from them."
-          confirm="Block"
-          danger
-          onClose={() => setConfirmBlock(false)}
-          onConfirm={() => {
-            client.declineRequest(convoId, true);
-            props.onDone();
-          }}
-        />
-      )}
     </div>
   );
 }
@@ -250,7 +290,8 @@ function Composer(props: {
   convoId: string;
   quote: Message | null;
   onClearQuote: () => void;
-  disabled: boolean;
+  blocked: boolean;
+  canAttach: boolean;
   apiRef: { current: { addFiles: (f: Array<File>) => void } | null };
 }) {
   const { client, convoId } = props;
@@ -263,8 +304,15 @@ function Composer(props: {
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const typingTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const disabled = props.blocked;
 
   const addFiles = async (list: Array<File>) => {
+    if (props.blocked) return;
+    if (!props.canAttach) {
+      // session-desktop pushNoMediaUntilApproved
+      toast(tStripped('messageRequestPendingDescription'), 'error');
+      return;
+    }
     for (const f of list) {
       if (f.size > MAX_ATTACHMENT_BYTES) {
         toast(`"${f.name}" is too large (max 10 MB)`, 'error');
@@ -286,22 +334,22 @@ function Composer(props: {
 
   useEffect(() => () => files.forEach(f => f.previewUrl && URL.revokeObjectURL(f.previewUrl)), []);
   useEffect(() => {
-    inputRef.current?.focus();
+    if (!disabled) inputRef.current?.focus();
   }, [convoId, props.quote]);
   useEffect(() => {
     if (!recording) return;
-    const t = setInterval(() => setRecTime(Date.now() - recording.started), 250);
-    return () => clearInterval(t);
+    const timer = setInterval(() => setRecTime(Date.now() - recording.started), 250);
+    return () => clearInterval(timer);
   }, [recording]);
 
   const send = async () => {
     const body = text.trim();
-    if ((!body && !files.length) || props.disabled) return;
+    if ((!body && !files.length) || disabled) return;
     if (body.length > 2000) {
       toast('Messages are limited to 2000 characters', 'error');
       return;
     }
-    const outgoing: Array<OutgoingFile> = files.map(f => ({
+    const outgoingFiles: Array<OutgoingFile> = files.map(f => ({
       data: f.data,
       contentType: f.contentType,
       fileName: f.fileName,
@@ -317,13 +365,17 @@ function Composer(props: {
     client.setDraft(convoId, '');
     client.userTyping(convoId, false);
     try {
-      await client.sendMessage(convoId, { body, files: outgoing, quote });
+      await client.sendMessage(convoId, { body, files: outgoingFiles, quote });
     } catch (e) {
       toast((e as Error).message, 'error');
     }
   };
 
   const startRecording = async () => {
+    if (!props.canAttach) {
+      toast(tStripped('messageRequestDisabledToastVoiceMessages'), 'error');
+      return;
+    }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       const mimeType = pickVoiceMime();
@@ -343,7 +395,7 @@ function Composer(props: {
     if (!r) return;
     setRecording(null);
     r.rec.onstop = async () => {
-      r.stream.getTracks().forEach(t => t.stop());
+      r.stream.getTracks().forEach(tr => tr.stop());
       if (!sendIt) return;
       const type = (r.rec.mimeType || 'audio/webm').split(';')[0];
       const blob = new Blob(r.chunks, { type });
@@ -361,13 +413,14 @@ function Composer(props: {
   };
 
   const q = props.quote;
+  const attachTitle = props.canAttach ? 'Attach photos, videos or files' : tStripped('messageRequestPendingDescription');
   return (
     <div class="composer-wrap">
       {q && (
         <div class="quote-preview">
           <div class="grow">
             <div class="quote-author">{q.outgoing ? 'You' : client.authorName(q.author)}</div>
-            <div class="quote-text">{snippetFor(q)}</div>
+            <div class="quote-text">{previewText(client, q)}</div>
           </div>
           <button class="icon-btn" aria-label="Cancel reply" onClick={props.onClearQuote}>
             <X size={18} />
@@ -423,7 +476,7 @@ function Composer(props: {
           </>
         ) : (
           <>
-            <button class="icon-btn" aria-label="Attach files" title="Attach photos, videos or files" disabled={props.disabled} onClick={() => fileRef.current?.click()}>
+            <button class="icon-btn" aria-label="Attach files" title={attachTitle} disabled={disabled || !props.canAttach} data-testid="attachments-button" onClick={() => fileRef.current?.click()}>
               <Paperclip size={22} />
             </button>
             <input
@@ -438,49 +491,55 @@ function Composer(props: {
                 input.value = '';
               }}
             />
-            <textarea
-              ref={inputRef}
-              class="composer-input"
-              rows={1}
-              placeholder={props.disabled ? 'You cannot send messages here' : 'Message'}
-              disabled={props.disabled}
-              value={text}
-              maxLength={2000}
-              data-testid="composer"
-              onInput={e => {
-                const v = (e.target as HTMLTextAreaElement).value;
-                setText(v);
-                client.setDraft(convoId, v);
-                if (v) {
-                  client.userTyping(convoId, true);
-                  if (typingTimer.current) clearTimeout(typingTimer.current);
-                  typingTimer.current = setTimeout(() => client.userTyping(convoId, false), 4000);
-                }
-                const el = e.target as HTMLTextAreaElement;
-                el.style.height = 'auto';
-                el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
-              }}
-              onKeyDown={e => {
-                if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
-                  e.preventDefault();
-                  void send();
-                }
-              }}
-              onPaste={e => {
-                const pasted = [...(e.clipboardData?.files ?? [])];
-                if (pasted.length) {
-                  e.preventDefault();
-                  void addFiles(pasted);
-                }
-              }}
-            />
+            <div class="composer-input-wrap grow">
+              <textarea
+                ref={inputRef}
+                class="composer-input"
+                rows={1}
+                placeholder={props.blocked ? tStripped('blockBlockedDescription') : 'Message'}
+                disabled={disabled}
+                value={text}
+                maxLength={2000}
+                data-testid="composer"
+                onInput={e => {
+                  const v = (e.target as HTMLTextAreaElement).value;
+                  setText(v);
+                  client.setDraft(convoId, v);
+                  if (v) {
+                    client.userTyping(convoId, true);
+                    if (typingTimer.current) clearTimeout(typingTimer.current);
+                    typingTimer.current = setTimeout(() => client.userTyping(convoId, false), 4000);
+                  }
+                  const el = e.target as HTMLTextAreaElement;
+                  el.style.height = 'auto';
+                  el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
+                }}
+                onKeyDown={e => {
+                  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+                    e.preventDefault();
+                    void send();
+                  }
+                }}
+                onPaste={e => {
+                  const pasted = [...(e.clipboardData?.files ?? [])];
+                  if (pasted.length) {
+                    e.preventDefault();
+                    void addFiles(pasted);
+                  }
+                }}
+              />
+              {props.blocked && (
+                // session-desktop BlockedOverlayOnCompositionBox: clicking offers to unblock
+                <button class="composer-blocked-overlay" aria-label="Unblock" onClick={() => showUnblockDialog(client, convoId)} />
+              )}
+            </div>
             {text.length > 1800 && <span class={`counter ${text.length > 2000 ? 'over' : ''}`}>{2000 - text.length}</span>}
             {text.trim() || files.length ? (
-              <button class="send-btn" aria-label="Send" data-testid="send" disabled={props.disabled || preparing > 0} onClick={() => void send()}>
+              <button class="send-btn" aria-label="Send" data-testid="send" disabled={disabled || preparing > 0} onClick={() => void send()}>
                 <SendHorizontal size={20} />
               </button>
             ) : (
-              <button class="icon-btn" aria-label="Record voice message" title="Record a voice message" disabled={props.disabled} onClick={() => void startRecording()}>
+              <button class="icon-btn" aria-label="Record voice message" title={props.canAttach ? 'Record a voice message' : attachTitle} disabled={disabled || !props.canAttach} onClick={() => void startRecording()}>
                 <Mic size={22} />
               </button>
             )}

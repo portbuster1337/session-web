@@ -9,8 +9,9 @@
     "start": "node server/relay.mjs",
     "typecheck": "tsc --noEmit -p .",
     "test": "node --import tsx --test test/unit/*.test.ts",
-    "test:network": "node --import tsx --test test/network/*.test.ts",
-    "e2e": "playwright test"
+    "test:network": "node --import tsx --test --test-timeout=600000 test/network/*.test.ts",
+    "e2e": "node --import tsx --test --test-timeout=1800000 test/e2e/browser.test.ts",
+    "test:interop": "node --import tsx --test test/interop/libsession.test.ts"
   },
   "license": "GPL-3.0",
   "type": "module",
@@ -25,6 +26,7 @@
   "devDependencies": {
     "@types/libsodium-wrappers-sumo": "^0.7.8",
     "@types/node": "^24.19.2",
+    "playwright-core": "^1.65.0",
     "protobufjs-cli": "^2.7.1",
     "tsx": "^4.23.15",
     "typescript": "^5.9.3",

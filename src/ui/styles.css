@@ -791,7 +791,7 @@ select.input {
   flex-direction: column;
 }
 
-.messages > div {
+.messages > .msg-wrap {
   display: contents;
 }
 
@@ -1143,11 +1143,15 @@ select.input {
   opacity: 1;
 }
 
-.react-picker,
-.msg-menu {
-  position: absolute;
-  z-index: 20;
-  bottom: calc(100% - 6px);
+.popover {
+  position: fixed;
+  z-index: 70;
+}
+
+.react-panel {
+  display: grid;
+  grid-template-columns: repeat(8, 34px);
+  gap: 2px;
   background: var(--panel-2);
   border: 1px solid var(--border);
   border-radius: 12px;
@@ -1155,23 +1159,7 @@ select.input {
   padding: 6px;
 }
 
-.msg-row.in .react-picker,
-.msg-row.in .msg-menu {
-  left: 40px;
-}
-
-.msg-row.out .react-picker,
-.msg-row.out .msg-menu {
-  right: 10px;
-}
-
-.react-picker {
-  display: grid;
-  grid-template-columns: repeat(8, 32px);
-  gap: 2px;
-}
-
-.react-picker button,
+.react-panel button,
 .quick-reacts button {
   border: none;
   background: none;
@@ -1180,17 +1168,9 @@ select.input {
   padding: 2px;
 }
 
-.react-picker button:hover,
+.react-panel button:hover,
 .quick-reacts button:hover {
   background: var(--hover);
-}
-
-.msg-menu {
-  min-width: 220px;
-}
-
-.msg-menu .danger {
-  color: var(--danger);
 }
 
 .quick-reacts {
@@ -1863,4 +1843,139 @@ select.input {
   .mnemonic-grid {
     grid-template-columns: repeat(2, 1fr);
   }
+}
+
+/* ---------------------------------------------------------------- message requests & menus */
+
+.context-menu {
+  min-width: 210px;
+  max-width: 300px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: var(--shadow);
+  padding: 6px;
+}
+
+.context-menu button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  text-align: left;
+  background: none;
+  border: none;
+  padding: 9px 10px;
+  border-radius: 8px;
+}
+
+.context-menu button:hover,
+.context-menu button:focus-visible {
+  background: var(--hover);
+  outline: none;
+}
+
+.context-menu .danger {
+  color: var(--danger);
+}
+
+.requests-banner .req-icon {
+  background: var(--accent);
+  color: var(--on-accent);
+  flex-shrink: 0;
+}
+
+.requests-banner .convo-name {
+  font-weight: 700;
+}
+
+.badge.dot {
+  min-width: 10px;
+  width: 10px;
+  height: 10px;
+  padding: 0;
+}
+
+.clear-all {
+  display: flex;
+  justify-content: center;
+  padding: 16px;
+}
+
+.trust-sender {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  align-self: flex-start;
+  border: none;
+  border-radius: 16px;
+  background: var(--bubble-in);
+  color: var(--text);
+  padding: 8px 14px;
+  margin: 0 0 4px;
+  font-size: 14px;
+}
+
+.trust-sender:hover {
+  background: var(--hover);
+}
+
+.bubble.hidden {
+  display: none;
+}
+
+.composer-input-wrap {
+  position: relative;
+  display: flex;
+  min-width: 0;
+}
+
+.composer-input-wrap .composer-input {
+  width: 100%;
+}
+
+.composer-blocked-overlay {
+  position: absolute;
+  inset: 0;
+  border: none;
+  border-radius: 20px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.request-bar p {
+  margin: 0;
+  max-width: 560px;
+}
+
+.block-link {
+  margin-top: 0;
+  text-decoration: none;
+  font-weight: 700;
+  color: var(--danger);
+}
+
+.confirm-text {
+  line-height: 1.5;
+}
+
+.confirm-text strong,
+.system-msg strong,
+.notice strong {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.member-row .grow.member-text {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+}
+
+.actions-section {
+  gap: 4px;
+}
+
+.actions-section .btn {
+  justify-content: flex-start;
 }

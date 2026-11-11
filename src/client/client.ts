@@ -54,12 +54,19 @@ export type ClientHooks = {
 };
 
 type PollState = { lastHashes: Record<string, string>; seen: Array<[string, number]> };
-type RawConfig = { hash: string; data: string; expiresAt: number };
+type RawConfig = { hash: string; data: string; expiresAt: number; ts?: number };
 type ConfigState = {
   applied: Record<number, number>;
   raw: Record<number, Array<RawConfig>>;
   /** last applied per-contact config values, so changes are applied edge-triggered */
-  contacts: Record<string, { blocked: boolean; priority: number; exp: string }>;
+  contacts: Record<string, { blocked: boolean; priority: number; exp: string; approved?: boolean; approvedMe?: boolean; nick?: string }>;
+  /** contacts (and their priority) in the most recent Contacts config */
+  contactPriorities?: Record<string, number>;
+  /** newest timestamp of the config messages merged into the applied config, per namespace */
+  latestTs?: Record<number, number>;
+  /** groups declined, left or deleted here, so an older synced UserGroups config does not bring them back */
+  declinedGroups?: Array<string>;
+  ntsPriority?: number;
   pendingGroups?: number;
   pendingCommunities?: number;
 };
@@ -67,6 +74,11 @@ type ConfigState = {
 const POLL_ACTIVE_MS = 3000;
 const POLL_BACKGROUND_MS = 15000;
 const USER_NAMESPACES = [NS.Default, NS.UserProfile, NS.Contacts, NS.UserGroups, NS.ConvoInfoVolatile];
+
+/** session-desktop PubKey.shorten */
+export function shortenId(id: string): string {
+  return id.length <= 8 ? id : `(${id.slice(0, 4)}...${id.slice(-4)})`;
+}
 
 function uuid() {
   const b = randomBytes(16);
@@ -160,6 +172,7 @@ export class SessionClient {
 
   private async loadState() {
     this.settings = { ...DEFAULT_SETTINGS, ...((await this.vault.getJSON<Settings>('settings')) ?? {}) };
+    delete (this.settings as Partial<Record<string, unknown>>).autoDownloadFromContacts; // replaced by per-chat auto download
     const convos = (await this.vault.getJSON<Array<Conversation>>('convos')) ?? [];
     for (const c of convos) this.convos.set(c.id, c);
     await Promise.all(
@@ -168,6 +181,12 @@ export class SessionClient {
         this.messages.set(c.id, msgs);
       })
     );
+    // state written before message requests followed session-desktop exactly
+    for (const c of this.convos.values()) {
+      const msgs = this.messages.get(c.id) ?? [];
+      if (c.active === undefined) c.active = msgs.length > 0 || isGroupId(c.id) || (c.approved && c.id !== this.sessionId);
+      if (!c.approvedMe && isSessionId(c.id) && msgs.some(m => !m.outgoing && m.kind === 'visible')) c.approvedMe = true;
+    }
     this.net.importState(await this.vault.getJSON<NetState>('net'));
     this.poll = (await this.vault.getJSON<PollState>('poll')) ?? { lastHashes: {}, seen: [] };
     const now = Date.now();
@@ -252,6 +271,7 @@ export class SessionClient {
           this.poll.seen = [...this.seen.entries()];
           entries.push(['poll', this.poll]);
         } else if (k === 'configs') entries.push(['configs', this.configs]);
+        else if (k === 'groups') entries.push(['groups', this.groups.export()]);
         else if (k.startsWith('msgs:')) entries.push([k, this.messages.get(k.slice(5)) ?? []]);
       }
       try {
@@ -287,33 +307,82 @@ export class SessionClient {
     return mnEncode(toHex(this.account.seed.subarray(0, 16)));
   }
 
+  // Message requests follow session-desktop (models/conversation.ts hasValidIncomingRequestValues /
+  // hasValidOutgoingRequestValues, state/selectors/conversations.ts):
+  //  - approved:   we accepted them (we sent them a message, or pressed Accept)
+  //  - approvedMe: they accepted us (they sent us a message, or a MessageRequestResponse)
+  //  - active:     the conversation was started or has had messages
+
+  /** Someone we did not accept yet wrote to us, or a group invite from someone we did not accept. */
+  isIncomingRequest(convoId: string): boolean {
+    const c = this.convos.get(convoId);
+    if (!c || !c.active || c.hidden || c.blocked) return false;
+    if (isGroupId(convoId)) return !!this.groups.get(convoId)?.invitePending;
+    return isSessionId(convoId) && convoId !== this.sessionId && !c.approved && c.approvedMe;
+  }
+
+  /** We started this conversation but they did not accept us yet. */
+  isOutgoingRequest(convoId: string): boolean {
+    const c = this.convos.get(convoId);
+    if (!c || !c.active || c.blocked || !isSessionId(convoId) || convoId === this.sessionId) return false;
+    return !c.approvedMe;
+  }
+
+  private static byPriorityThenActivity(a: Conversation, b: Conversation) {
+    return b.priority - a.priority || b.lastActivity - a.lastActivity;
+  }
+
   conversationList(): Array<Conversation> {
     return [...this.convos.values()]
-      .filter(c => !c.hidden && c.approved && !c.blocked)
-      .sort((a, b) => b.priority - a.priority || b.lastActivity - a.lastActivity);
+      .filter(c => {
+        if (c.blocked || c.hidden) return false;
+        if (isGroupId(c.id)) {
+          const g = this.groups.get(c.id);
+          return !!g && !g.invitePending;
+        }
+        // message requests (not approved by us) live in the separate "Message Requests" list
+        return !!c.active && (c.approved || c.id === this.sessionId);
+      })
+      .sort(SessionClient.byPriorityThenActivity);
   }
 
   requestList(): Array<Conversation> {
-    return [...this.convos.values()]
-      .filter(c => !c.hidden && !c.approved && !c.blocked && ((this.messages.get(c.id)?.length ?? 0) > 0 || (isGroupId(c.id) && !!this.groups.get(c.id))))
-      .sort((a, b) => b.lastActivity - a.lastActivity);
+    return [...this.convos.values()].filter(c => this.isIncomingRequest(c.id)).sort(SessionClient.byPriorityThenActivity);
+  }
+
+  /** What the "Message Requests" banner counts: requests with unread messages (like the official apps). */
+  unreadRequestCount(): number {
+    return this.requestList().filter(c => c.unread > 0 || c.markedUnread).length;
   }
 
   blockedList(): Array<Conversation> {
-    return [...this.convos.values()].filter(c => c.blocked);
+    return [...this.convos.values()].filter(c => c.blocked && isSessionId(c.id));
+  }
+
+  /** People we can invite to a group (session-desktop getPrivateContactsPubkeys: incl. message requests). */
+  contactList(): Array<Conversation> {
+    return [...this.convos.values()]
+      .filter(c => isSessionId(c.id) && c.id !== this.sessionId && c.active && !c.blocked)
+      .sort((a, b) => this.displayName(a.id).localeCompare(this.displayName(b.id)));
+  }
+
+  /** Both sides accepted each other (session-desktop isPrivateAndFriend). */
+  isFriend(convoId: string): boolean {
+    const c = this.convos.get(convoId);
+    return !!c && isSessionId(convoId) && c.approved && c.approvedMe;
   }
 
   displayName(convoId: string): string {
     if (convoId === this.sessionId) return 'Note to Self';
     const c = this.convos.get(convoId);
-    if (isGroupId(convoId)) return c?.name || this.groups.get(convoId)?.name || 'Group';
-    return c?.nickname || c?.name || `${convoId.slice(0, 4)}…${convoId.slice(-4)}`;
+    if (isGroupId(convoId)) return c?.name || this.groups.get(convoId)?.name || 'Unknown';
+    return c?.nickname || c?.name || shortenId(convoId);
   }
 
   authorName(sessionId: string): string {
     if (sessionId === this.sessionId) return this.account.displayName || 'You';
     const c = this.convos.get(sessionId);
-    return c?.nickname || c?.name || `${sessionId.slice(0, 4)}…${sessionId.slice(-4)}`;
+    return c?.nickname || c?.name || shortenId(sessionId);
   }
 
   getMessages(convoId: string): Array<Message> {
@@ -353,6 +422,7 @@ export class SessionClient {
       profileUpdatedAt: 0,
       approved: false,
       approvedMe: false,
+      active: false,
       blocked: false,
       hidden: false,
       priority: 0,
@@ -381,6 +451,7 @@ export class SessionClient {
     const c = this.getOrCreateConvo(this.sessionId);
     c.approved = true;
     c.approvedMe = true;
+    c.autoDownload = true;
     c.name = 'Note to Self';
   }
 
@@ -646,7 +717,7 @@ export class SessionClient {
     const now = Date.now();
     const raw = (this.configs.raw[ns] ?? []).filter(r => r.expiresAt > now);
     for (const m of msgs) {
-      if (!raw.some(r => r.hash === m.hash)) raw.push({ hash: m.hash, data: m.data, expiresAt: m.expiration ?? now + TTL.CONFIG });
+      if (!raw.some(r => r.hash === m.hash)) raw.push({ hash: m.hash, data: m.data, expiresAt: m.expiration ?? now + TTL.CONFIG, ts: m.timestamp });
     }
     this.configs.raw[ns] = raw.slice(-24);
     this.markDirty('configs');
@@ -663,6 +734,9 @@ export class SessionClient {
     if (!parsed) return;
     if ((this.configs.applied[ns] ?? -1) >= parsed.seqno) return;
     this.configs.applied[ns] = parsed.seqno;
+    const hashes = new Set(parsed.hashes);
+    const ts = Math.max(0, ...this.configs.raw[ns].filter(r => hashes.has(r.hash)).map(r => r.ts ?? 0));
+    if (ts) (this.configs.latestTs ??= {})[ns] = Math.max(this.configs.latestTs?.[ns] ?? 0, ts);
     try {
       if (ns === ConfigNamespace.UserProfile) this.applyUserProfileConfig(parsed);
       else if (ns === ConfigNamespace.Contacts) this.applyContactsConfig(parsed);
@@ -675,6 +749,14 @@ export class SessionClient {
 
   private applyUserProfileConfig(cfg: ParsedConfig) {
     const p = readUserProfile(cfg);
+    const prevNts = this.configs.ntsPriority;
+    if (prevNts === undefined ? p.ntsPriority !== 0 : prevNts !== p.ntsPriority) {
+      const nts = this.getOrCreateConvo(this.sessionId);
+      nts.hidden = p.ntsPriority < 0;
+      nts.priority = Math.max(0, p.ntsPriority);
+      this.touchConvo(nts);
+    }
+    this.configs.ntsPriority = p.ntsPriority;
     const a = this.account;
     const newer = p.updatedAtSeconds > a.profileUpdatedAt || !a.displayName;
     if (!newer) return;
@@ -694,6 +776,10 @@ export class SessionClient {
 
   private applyContactsConfig(cfg: ParsedConfig) {
     const contacts = readContacts(cfg);
+    const seen: Record<string, number> = {};
+    // the first time a contact shows up in the synced config only non-default values are taken
+    // over, so what was done in this browser (which does not push user configs yet) is not undone
+    const flip = (old: boolean | undefined, now: boolean) => (old === undefined ? now : old !== now);
     for (const k of contacts) {
       if (k.sessionId === this.sessionId || !isSessionId(k.sessionId)) continue;
       const c = this.getOrCreateConvo(k.sessionId);
@@ -705,26 +791,38 @@ export class SessionClient {
         }
         c.profileUpdatedAt = Math.max(c.profileUpdatedAt, k.profileUpdatedSeconds);
       }
-      c.nickname = k.nickname || undefined;
-      if (k.approved) c.approved = true;
-      if (k.approvedMe) c.approvedMe = true;
+      // Values are applied when they change in the synced config, so changes made in this browser
+      // (which does not push user configs) are not reverted by an older config.
       const prev = this.configs.contacts[k.sessionId];
+      const nick = k.nickname || undefined;
+      if (prev ? prev.nick !== nick : !!nick) c.nickname = nick;
+      if (flip(prev?.approved, k.approved)) c.approved = k.approved;
+      if (flip(prev?.approvedMe, k.approvedMe)) c.approvedMe = k.approvedMe;
       const exp = `${k.expirationMode}:${k.expirationSeconds}`;
-      if (!prev || prev.blocked !== k.blocked) c.blocked = k.blocked;
-      if (!prev || prev.priority !== k.priority) {
+      if (flip(prev?.blocked, k.blocked)) c.blocked = k.blocked;
+      if (prev ? prev.priority !== k.priority : k.priority !== 0) {
+        const wasHidden = !!prev && prev.priority < 0;
         c.priority = Math.max(0, k.priority);
-        c.hidden = k.priority < 0 && !(this.messages.get(c.id)?.length);
+        if (k.priority < 0) {
+          // like session-desktop: a conversation hidden on another device loses its messages here too
+          if (!wasHidden) this.clearMessagesLocal(c.id);
+          c.hidden = true;
+        } else c.hidden = false;
       }
-      if (!prev || prev.exp !== exp) {
+      if (prev ? prev.exp !== exp : k.expirationMode !== 'off') {
         c.expirationMode = k.expirationMode;
         c.expirationSeconds = k.expirationSeconds;
       }
-      this.configs.contacts[k.sessionId] = { blocked: k.blocked, priority: k.priority, exp };
-      if (k.createdSeconds && c.lastActivity === c.createdAt) {
-        c.createdAt = k.createdSeconds * 1000;
-        c.lastActivity = Math.min(c.lastActivity, c.createdAt);
+      this.configs.contacts[k.sessionId] = { blocked: k.blocked, priority: k.priority, exp, approved: k.approved, approvedMe: k.approvedMe, nick };
+      if (!c.active && k.createdSeconds) {
+        c.active = true;
+        if (!this.messages.get(c.id)?.length) c.lastActivity = k.createdSeconds * 1000;
       }
+      seen[k.sessionId] = k.priority;
     }
+    // contacts deleted on another device ("Delete Contact")
+    for (const id of Object.keys(this.configs.contactPriorities ?? {})) if (!(id in seen)) this.resetContact(id);
+    this.configs.contactPriorities = seen;
     this.markDirty('convos');
     this.log('info', `contacts restored from synced config: ${contacts.length}`);
   }
@@ -753,7 +851,8 @@ export class SessionClient {
     const communities = btDict(cfg.data.get('o'));
     let nComm = 0;
     if (communities) for (const v of communities.values()) nComm += btDict(btDict(v)?.get('R'))?.size ?? 0;
-    this.groups.restoreFromUserGroups(readUserGroups(cfg.data));
+    const declined = new Set(this.configs.declinedGroups ?? []);
+    this.groups.restoreFromUserGroups(readUserGroups(cfg.data).filter(e => !declined.has(e.id)));
     this.configs.pendingGroups = 0;
     this.configs.pendingCommunities = nComm;
     this.markDirty('configs');
@@ -804,20 +903,27 @@ export class SessionClient {
       return;
     }
     const fromUs = sender === this.sessionId;
-    if (!fromUs && this.convos.get(sender)?.blocked) return;
+    if (!fromUs && this.convos.get(sender)?.blocked && !content.dataMessage?.groupUpdateMessage?.promoteMessage) return;
 
     if (content.dataMessage) return this.handleDataMessage(d, m, content.dataMessage as SessionProtos.DataMessage);
     if (content.receiptMessage) return this.handleReceipt(sender, content.receiptMessage);
     if (content.typingMessage) return this.handleTyping(sender, sentAt, content.typingMessage);
     if (content.unsendRequest) return this.handleUnsend(sender, content.unsendRequest);
     if (content.messageRequestResponse) {
-      if (fromUs) return;
+      // session-desktop handleMessageRequestResponse: they accepted our message request
+      if (fromUs || !content.messageRequestResponse.isApproved || !isSessionId(sender)) return;
+      if (this.shouldDropPrivateMessage(sender, sentAt)) return;
       const c = this.getOrCreateConvo(sender);
       const firstTime = !c.approvedMe;
       c.approvedMe = true;
+      if (!c.active) {
+        c.active = true;
+        c.lastActivity = Math.max(c.lastActivity, sentAt);
+      }
+      c.hidden = false;
       this.applyIncomingProfile(sender, content.messageRequestResponse.profile, content.messageRequestResponse.profileKey);
       this.touchConvo(c);
-      if (firstTime && c.approved) this.addSystemMessage(sender, sender, sentAt, 'request-accepted', m.hash);
+      if (firstTime) this.addSystemMessage(sender, sender, sentAt, 'request-accepted', m.hash);
       return;
     }
     if (content.dataExtractionNotification) {
@@ -851,7 +957,8 @@ export class SessionClient {
     hash?: string,
     body?: string,
     invite?: { name: string; url?: string },
-    expiration?: { mode: ExpirationMode; seconds: number }
+    expiration?: { mode: ExpirationMode; seconds: number },
+    update?: Message['update']
   ) {
     if (this.findMessage(convoId, author, sentAt)) return;
     const c = this.getOrCreateConvo(convoId);
@@ -867,6 +974,7 @@ export class SessionClient {
       attachments: [],
       hash,
       invite,
+      update,
       expirationMode: expiration?.mode,
       expirationSeconds: expiration?.seconds,
     });
@@ -880,6 +988,8 @@ export class SessionClient {
     const fromUs = sender === this.sessionId;
     const syncTarget = dm.syncTarget || '';
     if (syncTarget && !fromUs) return; // sync messages can only come from our own devices
+    const target = fromUs ? syncTarget : sender;
+    if (target && this.shouldDropPrivateMessage(target, sentAt)) return;
 
     if (dm.groupUpdateMessage) {
       // invites and promotions to 03 groups arrive as 1o1 messages
@@ -911,7 +1021,7 @@ export class SessionClient {
   }) {
     const { convoId, sender, sentAt, dm, content, isGroup } = ctx;
     const fromUs = sender === this.sessionId;
-    if (!fromUs && this.convos.get(sender)?.blocked && !isGroup) return;
+    if (!fromUs && this.convos.get(sender)?.blocked) return;
     if (!fromUs) this.applyIncomingProfile(sender, dm.profile, dm.profileKey);
     let exp = expirationFromContent(content);
     // groups only support "disappear after send"
@@ -996,12 +1106,26 @@ export class SessionClient {
       if (ctx.retrieveExpiration < sentAt + TTL.CONTENT - 60_000) msg.expiresAt = ctx.retrieveExpiration;
     }
 
-    if (fromUs && !isGroup) c.approved = true; // we sent a message from another device
-    c.hidden = false;
+    if (!isGroup && convoId !== this.sessionId) {
+      if (fromUs) c.approved = true; // we sent them a message from another of our devices
+      else {
+        // a reply from someone who had not accepted our request yet counts as accepting it
+        // (older clients do not send a MessageRequestResponse)
+        if (this.isOutgoingRequest(convoId)) this.addSystemMessage(convoId, sender, sentAt - 1, 'request-accepted');
+        c.approvedMe = true;
+      }
+    }
+    // a conversation is resurfaced by someone else writing; our own synced messages do not unhide it
+    if (!fromUs) c.hidden = false;
+    c.active = true;
     c.lastActivity = Math.max(c.lastActivity, sentAt);
     this.insertMessage(msg);
     if (!fromUs) {
       if (sentAt > c.lastReadTs) c.unread++;
+      // the first message of a new request brings the hidden "Message Requests" banner back
+      if (this.settings.hideMessageRequests && this.isIncomingRequest(convoId) && (this.messages.get(convoId) ?? []).filter(x => !x.outgoing && x.kind === 'visible').length < 2) {
+        this.updateSettings({ hideMessageRequests: false });
+      }
       this.maybeNotify(c, msg);
     }
     this.touchConvo(c);
@@ -1018,18 +1142,35 @@ export class SessionClient {
     }
   }
 
+  /** session-desktop isTrustedForAttachmentDownload: groups, ourselves, and 1:1 chats set to "Auto Download" */
+  isTrustedForDownload(convoId: string): boolean {
+    if (isGroupId(convoId) || convoId === this.sessionId) return true;
+    return !!this.convos.get(convoId)?.autoDownload;
+  }
+
   private shouldAutoDownload(c: Conversation, msg: Message) {
-    if (msg.outgoing) return true;
-    return c.approved && this.settings.autoDownloadFromContacts;
+    return msg.outgoing || this.isTrustedForDownload(c.id);
   }
 
   private maybeNotify(c: Conversation, msg: Message) {
     if (this.restoring || !this.settings.notifications || !this.hooks.notify) return;
     if (this.hooks.isVisible?.() && this.openConvo === c.id) return;
+    if (!c.approved && !isGroupId(c.id)) {
+      // session-desktop: only the first message request is announced, without saying who sent it
+      const requests = this.requestList();
+      const first = (this.messages.get(c.id) ?? []).filter(x => !x.outgoing && x.kind === 'visible').length === 1;
+      if (requests.length === 1 && requests[0].id === c.id && first) this.hooks.notify({ title: 'Session', body: 'You have a new message request', convoId: c.id });
+      return;
+    }
+    // session-desktop util/notifications.ts: "Name and Content", "Name Only", "No Name or Content"
     const level = this.settings.notificationContent;
-    const title = level === 'none' ? 'Session' : this.displayName(c.id);
-    const body = level === 'message' ? msg.body || (msg.attachments.length ? 'Attachment' : 'New message') : 'You have a new message';
-    this.hooks.notify({ title, body, convoId: c.id });
+    const name = this.displayName(c.id);
+    if (level === 'none') return this.hooks.notify({ title: 'Session', body: 'New Message', convoId: c.id });
+    if (level === 'name') return this.hooks.notify({ title: 'New Message', body: `From: ${name}`, convoId: c.id });
+    const a = msg.attachments[0];
+    let text = msg.body || (a ? (a.flags === 1 ? 'Voice message' : a.contentType.startsWith('image/') ? 'Image' : a.contentType.startsWith('video/') ? 'Video' : a.contentType.startsWith('audio/') ? 'Audio' : 'Attachment') : '');
+    if (isGroupId(c.id)) text = `${this.authorName(msg.author)}: ${text}`;
+    this.hooks.notify({ title: name, body: text, convoId: c.id });
   }
 
   /** set by the UI: the conversation currently on screen */
@@ -1086,8 +1227,9 @@ export class SessionClient {
   }
 
   /** @internal */
-  markDeleted(m: Message) {
+  markDeleted(m: Message, locally = false) {
     m.deleted = true;
+    m.deletedLocally = locally || undefined;
     m.body = undefined;
     for (const a of m.attachments) void this.vault.delete(`att:${a.id}`).catch(() => undefined);
     m.attachments = [];
@@ -1141,7 +1283,9 @@ export class SessionClient {
   /** Tell the sender we saved their media (like the official apps do on "Save"). */
   notifyMediaSaved(messageId: string) {
     const msg = this.findMessageById(messageId);
-    if (!msg || msg.outgoing || msg.convoId === this.sessionId) return;
+    // session-desktop: only in 1:1 chats, never for message requests or blocked contacts
+    if (!msg || msg.outgoing || msg.convoId === this.sessionId || !isSessionId(msg.convoId)) return;
+    if (this.isIncomingRequest(msg.convoId) || this.convos.get(msg.convoId)?.blocked) return;
     const sentAt = this.net.now();
     void this.storeTo(msg.convoId, encodeFor1o1(M.dataExtractionNotification(sentAt, msg.sentAt), this.id, sentAt, msg.convoId), TTL.CONTENT).catch(() => undefined);
   }
@@ -1171,20 +1315,21 @@ export class SessionClient {
     return this.net.now();
   }
 
-  /** Starts (or re-opens) a 1o1 conversation with an Account ID. */
+  /**
+   * Opens a 1:1 conversation with an Account ID (session-desktop OverlayMessage): it becomes active,
+   * but is only approved (and listed) once we send a message.
+   */
   startConversation(sessionId: string): Conversation {
     const id = sessionId.trim().toLowerCase();
     if (!isSessionId(id)) throw new Error('Invalid Account ID');
     const c = this.getOrCreateConvo(id);
-    c.hidden = false;
-    if (!c.approved) {
-      // starting a conversation ourselves counts as approving it (unless it's a pending request)
-      const hasIncoming = (this.messages.get(id) ?? []).some(m => !m.outgoing);
-      if (!hasIncoming) c.approved = true;
+    if (!c.active || c.hidden) {
+      if (!c.active) c.lastActivity = Date.now();
+      c.active = true;
+      c.hidden = false;
+      this.touchConvo(c);
+      this.emit();
     }
-    c.lastActivity = Date.now();
-    this.touchConvo(c);
-    this.emit();
     return c;
   }
 
@@ -1199,9 +1344,18 @@ export class SessionClient {
       const g = this.groups.get(convoId);
       if (!g) throw new Error('Unknown group');
       if (g.kicked || g.destroyed) throw new Error('You can no longer send messages to this group');
-      if (g.invitePending) throw new Error('Accept the group invite first');
+      // "Sending a message to this group will automatically accept the group invite."
+      if (g.invitePending) await this.groups.acceptInvite(convoId);
+    } else if (files.length && !this.canSendAttachments(convoId)) {
+      throw new Error(
+        files.some(f => f.voice)
+          ? 'You cannot send voice messages until your Message Request is accepted'
+          : 'You cannot send attachments until your Message Request is accepted'
+      );
     }
     const sentAt = await this.networkNow();
+    // replying to a message request accepts it (session-desktop handleAcceptConversationRequestWithoutConfirm)
+    const acceptsRequest = isSessionId(convoId) && convoId !== this.sessionId && !c.approved && c.approvedMe;
     const msg: Message = {
       id: uuid(),
       convoId,
@@ -1234,16 +1388,18 @@ export class SessionClient {
       await this.vault.putBytes(`att:${a.id}`, f.data);
       msg.attachments.push(a);
     }
-    const wasRequest = !c.approved;
+    if (acceptsRequest) this.addSystemMessage(convoId, this.sessionId, sentAt - 100, 'request-accepted');
     c.approved = true;
+    c.active = true;
     c.hidden = false;
+    c.markedUnread = false;
     c.lastActivity = sentAt;
     c.lastReadTs = Math.max(c.lastReadTs, sentAt);
     c.unread = 0;
     this.insertMessage(msg);
     this.touchConvo(c);
     this.emit();
-    void this.dispatch(msg, wasRequest);
+    void this.dispatch(msg, acceptsRequest);
     return msg;
   }
 
@@ -1289,7 +1445,7 @@ export class SessionClient {
     return pointers;
   }
 
-  private async dispatch(msg: Message, wasRequest: boolean) {
+  private async dispatch(msg: Message, sendApproval: boolean) {
     const c = this.convos.get(msg.convoId)!;
     const isNts = msg.convoId === this.sessionId;
     try {
@@ -1312,7 +1468,7 @@ export class SessionClient {
         this.emit();
         return;
       }
-      if (!isNts && (wasRequest || (!c.approvedMe && (this.messages.get(c.id) ?? []).some(m => !m.outgoing)))) {
+      if (!isNts && sendApproval) {
         await this.sendRequestResponse(c, msg.sentAt - 100).catch(e => this.log('warn', `request response failed: ${e.message}`));
       }
       const syncContent = M.visibleMessage({
@@ -1364,33 +1520,147 @@ export class SessionClient {
     await this.storeTo(c.id, encodeFor1o1(content, this.id, sentAt, c.id), TTL.CONTENT);
   }
 
-  /** Accept a message request (sends a MessageRequestResponse like the official apps). */
+  /** Accept a message request (session-desktop handleAcceptConversationRequestWithoutConfirm). */
   async acceptRequest(convoId: string) {
     if (isGroupId(convoId)) {
       await this.groups.acceptInvite(convoId);
       return;
     }
-    const c = this.getOrCreateConvo(convoId);
+    const c = this.convos.get(convoId);
+    if (!c || c.approved || !isSessionId(convoId) || convoId === this.sessionId) return;
+    // approvedMe is not set here: we do not know whether they wrote to us
+    const theyApprovedUs = c.approvedMe;
     c.approved = true;
+    c.active = true;
     c.hidden = false;
     this.touchConvo(c);
     this.emit();
-    for (const m of this.messages.get(convoId) ?? []) for (const a of m.attachments) if (!a.local) void this.downloadAttachment(m.id, a.id);
+    if (!theyApprovedUs) return;
     const sentAt = await this.networkNow();
+    this.addSystemMessage(convoId, this.sessionId, sentAt, 'request-accepted');
+    this.emit();
     await this.sendRequestResponse(c, sentAt);
   }
 
-  declineRequest(convoId: string, block = false) {
+  /**
+   * Delete (decline) a message request, optionally blocking the sender (session-desktop
+   * declineConversationWithoutConfirm). Nothing is sent to them. The request is also removed from
+   * our swarm, so our other devices and a later sign-in do not show it again.
+   */
+  async declineRequest(convoId: string, block = false): Promise<void> {
     const c = this.convos.get(convoId);
     if (!c) return;
     if (isGroupId(convoId)) {
+      // blocking a group invite blocks the person who sent it
       const inviter = this.groups.get(convoId)?.invitedBy;
-      void this.groups.leaveGroup(convoId);
       if (block && inviter) this.setBlocked(inviter, true);
+      await this.groups.declineInvite(convoId);
       return;
     }
-    this.deleteConversation(convoId);
-    if (block) this.setBlocked(convoId, true);
+    const hashes = this.swarmHashesOf(convoId);
+    this.clearMessagesLocal(convoId);
+    c.hidden = true;
+    c.markedUnread = false;
+    if (block) c.blocked = true;
+    this.touchConvo(c);
+    this.emit();
+    await this.removeFromOurSwarm(hashes);
+  }
+
+  /** "Clear All" message requests and group invites. */
+  async clearAllRequests(): Promise<void> {
+    await Promise.allSettled(this.requestList().map(c => this.declineRequest(c.id)));
+  }
+
+  /** hashes in our own swarm of the messages of a 1:1 conversation (theirs, and our synced copies) */
+  private swarmHashesOf(convoId: string): Array<string> {
+    if (!isSessionId(convoId)) return [];
+    return (this.messages.get(convoId) ?? []).map(m => m.hash).filter((h): h is string => !!h);
+  }
+
+  private async removeFromOurSwarm(hashes: Array<string>) {
+    for (let i = 0; i < hashes.length; i += 100) {
+      const chunk = hashes.slice(i, i + 100);
+      await this.net
+        .swarmBatch(this.sessionId, () => [deleteHashesRequest(this.id, chunk)])
+        .catch(e => this.log('warn', `could not remove messages from the swarm: ${e.message}`));
+    }
+  }
+
+  /** @internal a group left, deleted or declined here: an older synced UserGroups config must not bring it back */
+  rememberRemovedGroup(groupId: string) {
+    const list = (this.configs.declinedGroups ??= []);
+    if (!list.includes(groupId)) list.push(groupId);
+    this.markDirty('configs');
+  }
+
+  /** @internal we were invited (again) to a group we had removed */
+  forgetRemovedGroup(groupId: string) {
+    const list = this.configs.declinedGroups;
+    if (list?.includes(groupId)) {
+      this.configs.declinedGroups = list.filter(x => x !== groupId);
+      this.markDirty('configs');
+    }
+  }
+
+  /** Hide Note to Self from the conversation list (it comes back when it is used). */
+  setHidden(convoId: string, hidden: boolean) {
+    const c = this.convos.get(convoId);
+    if (!c || c.hidden === hidden) return;
+    c.hidden = hidden;
+    this.touchConvo(c);
+    this.emit();
+  }
+
+  /** Media can be sent once the other person accepted our request (session-desktop getSelectedCanAddAttachments). */
+  canSendAttachments(convoId: string): boolean {
+    const c = this.convos.get(convoId);
+    if (!c || c.blocked) return false;
+    if (isGroupId(convoId) || convoId === this.sessionId) return true;
+    return c.approvedMe;
+  }
+
+  /** No reactions in message requests (session-desktop hasReactions). */
+  canReact(convoId: string): boolean {
+    if (isGroupId(convoId) || convoId === this.sessionId) return true;
+    return !!this.convos.get(convoId)?.approved;
+  }
+
+  /**
+   * "Auto Download" for a 1:1 chat (session-desktop ClickToTrustSender / isTrustedForAttachmentDownload):
+   * its media and files then download automatically; what is pending in the last 100 messages is fetched.
+   */
+  setAutoDownload(convoId: string, value: boolean) {
+    const c = this.convos.get(convoId);
+    if (!c) return;
+    c.autoDownload = value;
+    this.touchConvo(c);
+    this.emit();
+    if (!value) return;
+    for (const m of (this.messages.get(convoId) ?? []).slice(-100)) {
+      if (m.outgoing) continue;
+      for (const a of m.attachments) if (!a.local && (a.state === 'pending' || a.state === 'failed')) void this.downloadAttachment(m.id, a.id);
+    }
+  }
+
+  setMarkedUnread(convoId: string, value: boolean) {
+    const c = this.convos.get(convoId);
+    if (!c || !!c.markedUnread === value) return;
+    c.markedUnread = value;
+    this.touchConvo(c);
+    this.emit();
+  }
+
+  /**
+   * session-desktop shouldDropIncomingPrivateMessage: an old message for a conversation that a more
+   * recent synced Contacts config no longer has (or has hidden) was deleted on another device.
+   */
+  private shouldDropPrivateMessage(convoId: string, sentAt: number): boolean {
+    const latest = this.configs.latestTs?.[NS.Contacts];
+    if (!latest || !sentAt || sentAt > latest - 2 * 60_000) return false;
+    if (!isSessionId(convoId) || convoId === this.sessionId || !this.configs.contactPriorities) return false;
+    const priority = this.configs.contactPriorities[convoId];
+    return priority === undefined || priority < 0;
   }
 
   setBlocked(convoId: string, blocked: boolean) {
@@ -1414,25 +1684,77 @@ export class SessionClient {
     this.emit();
   }
 
+  /** Delete Conversation (session-desktop delete1o1 justHidePrivate): hidden and emptied, the contact stays. */
   deleteConversation(convoId: string) {
     const c = this.convos.get(convoId);
     if (!c) return;
-    for (const m of this.messages.get(convoId) ?? []) for (const a of m.attachments) void this.vault.delete(`att:${a.id}`).catch(() => undefined);
-    this.messages.set(convoId, []);
-    this.touchMessages(convoId);
+    if (convoId !== this.sessionId) void this.removeFromOurSwarm(this.swarmHashesOf(convoId));
+    this.clearMessagesLocal(convoId);
     c.hidden = convoId !== this.sessionId;
-    c.unread = 0;
-    if (!c.approved) c.approved = false;
+    c.markedUnread = false;
     this.touchConvo(c);
     this.emit();
   }
 
+  /** Clear All Messages: removes the messages from this device only. */
+  clearMessages(convoId: string) {
+    if (!this.convos.get(convoId)) return;
+    this.clearMessagesLocal(convoId);
+    this.emit();
+  }
+
+  /** @internal */
+  clearMessagesLocal(convoId: string) {
+    for (const m of this.messages.get(convoId) ?? []) for (const a of m.attachments) void this.vault.delete(`att:${a.id}`).catch(() => undefined);
+    this.messages.set(convoId, []);
+    this.touchMessages(convoId);
+    const c = this.convos.get(convoId);
+    if (c) {
+      c.unread = 0;
+      this.touchConvo(c);
+    }
+  }
+
+  /** Delete Contact: forgets them; future messages from them arrive as a message request. */
+  deleteContact(convoId: string) {
+    if (!isSessionId(convoId) || convoId === this.sessionId) return;
+    void this.removeFromOurSwarm(this.swarmHashesOf(convoId));
+    this.resetContact(convoId);
+    this.emit();
+  }
+
+  private resetContact(convoId: string) {
+    const c = this.convos.get(convoId);
+    if (!c) return;
+    this.clearMessagesLocal(convoId);
+    Object.assign(c, {
+      approved: false,
+      approvedMe: false,
+      nickname: undefined,
+      active: false,
+      blocked: false,
+      hidden: false,
+      priority: 0,
+      unread: 0,
+      markedUnread: false,
+      autoDownload: false,
+      expirationMode: 'off',
+      expirationSeconds: 0,
+    } satisfies Partial<Conversation>);
+    this.touchConvo(c);
+  }
+
+  /**
+   * "Delete on this device only" (session-desktop markDeletedThisDevice): the message stays as
+   * "This message was deleted on this device"; deleting that (or a control message) removes it.
+   */
   deleteForMe(messageId: string) {
     const msg = this.findMessageById(messageId);
     if (!msg) return;
-    for (const a of msg.attachments) void this.vault.delete(`att:${a.id}`).catch(() => undefined);
-    const list = (this.messages.get(msg.convoId) ?? []).filter(m => m.id !== messageId);
-    this.messages.set(msg.convoId, list);
+    if (msg.deleted || msg.kind !== 'visible') {
+      for (const a of msg.attachments) void this.vault.delete(`att:${a.id}`).catch(() => undefined);
+      this.messages.set(msg.convoId, (this.messages.get(msg.convoId) ?? []).filter(m => m.id !== messageId));
+    } else this.markDeleted(msg, true);
     this.touchMessages(msg.convoId);
     this.emit();
   }
@@ -1469,6 +1791,7 @@ export class SessionClient {
   async react(messageId: string, emoji: string) {
     const msg = this.findMessageById(messageId);
     if (!msg) return;
+    if (!this.canReact(msg.convoId)) throw new Error('Accept the message request to react to messages');
     const mine = (msg.reactions?.[emoji] ?? []).includes(this.sessionId);
     const sentAt = await this.networkNow();
     const reaction = { id: msg.sentAt, author: msg.author, emoji, remove: mine };
@@ -1500,11 +1823,15 @@ export class SessionClient {
   }
 
   canChangeExpiration(convoId: string): boolean {
-    return !isGroupId(convoId) || this.groups.isAdmin(convoId);
+    if (isGroupId(convoId)) return this.groups.isAdmin(convoId) && !this.isIncomingRequest(convoId);
+    // session-desktop setDisappearingMessagesByConvoId: not while a message request is pending
+    if (this.convos.get(convoId)?.blocked) return false;
+    return !this.isIncomingRequest(convoId) && !this.isOutgoingRequest(convoId);
   }
 
   async setExpiration(convoId: string, mode: ExpirationMode, seconds: number) {
     if (!this.expirationModes(convoId).includes(mode)) throw new Error('This conversation does not support that disappearing mode');
+    if (!isGroupId(convoId) && !this.canChangeExpiration(convoId)) throw new Error('Disappearing messages can be set once the message request is accepted');
     if (isGroupId(convoId)) {
       await this.groups.setGroupExpiration(convoId, mode === 'off' ? 0 : seconds);
       return;
@@ -1573,9 +1900,10 @@ export class SessionClient {
         changed = true;
       }
     }
-    if (latest !== c.lastReadTs || c.unread) {
+    if (latest !== c.lastReadTs || c.unread || c.markedUnread) {
       c.lastReadTs = latest;
       c.unread = 0;
+      c.markedUnread = false;
       this.touchConvo(c);
       changed = true;
     }
@@ -1590,7 +1918,7 @@ export class SessionClient {
         .swarmBatch(this.sessionId, () => [expireRequest(this.id, shorten.map(x => x.hash), expiry, 'shorten')])
         .catch(e => this.log('warn', `swarm expiry update failed: ${e.message}`));
     }
-        if (toReceipt.length && this.settings.readReceipts && c.approved && convoId !== this.sessionId && !isGroupId(convoId) && !this.restoring) {
+    if (toReceipt.length && this.settings.readReceipts && !this.isIncomingRequest(convoId) && !c.blocked && convoId !== this.sessionId && !isGroupId(convoId) && !this.restoring) {
       void (async () => {
         const sentAt = await this.networkNow();
         await this.storeTo(convoId, encodeFor1o1(M.readReceipt(sentAt, toReceipt), this.id, sentAt, convoId), TTL.CONTENT);

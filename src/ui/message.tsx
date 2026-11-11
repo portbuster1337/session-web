@@ -1,20 +1,24 @@
+import { Fragment } from 'preact';
 import { useEffect, useState } from 'preact/hooks';
 import type { SessionClient } from '../client/client';
 import type { Attachment, Message } from '../client/types';
 import { formatTimer } from '../client/types';
 import { canDisplayImage, isAudio, isImage, isVideo } from '../client/media';
-import { Avatar, Confirm, Modal, Spinner, toast } from './components';
+import { Avatar, Confirm, ContextMenu, Modal, Popover, Spinner, anchorOf, toast, type Anchor, type MenuItem } from './components';
+import { isSessionId } from '../core/keys';
+import { showAutoDownloadDialog } from './actions';
+import { systemContent } from './systemText';
+import { t, tStripped } from './strings';
 import {
-  Check,
-  CheckCheck,
   ChevronLeft,
   ChevronRight,
-  CircleAlert,
-  Clock,
+  CircleCheck,
+  CircleEllipsis,
   Copy,
   Crown,
   Download,
   Ellipsis,
+  Eye,
   FileText,
   Film,
   Forward,
@@ -31,6 +35,7 @@ import {
   SmilePlus,
   Timer,
   Trash2,
+  TriangleAlert,
   UserMinus,
   Users,
   X,
@@ -38,7 +43,8 @@ import {
 import { useAttachmentUrl, useNow } from './hooks';
 import { copyText, downloadBlob, extensionFor, formatBytes, formatClock, formatDuration, formatRemaining, isGroup, linkify, snippetFor } from './util';
 
-const QUICK_REACTIONS = ['😂', '🥰', '😢', '😡', '😮', '😈'];
+// session-desktop DEFAULT_RECENT_REACTS
+const RECENT_REACTIONS = ['😂', '🥰', '😢', '😡', '😮', '😈'];
 const MORE_REACTIONS = ['👍', '👎', '❤️', '🔥', '🎉', '🙏', '👏', '😍', '🤔', '😎', '💯', '✅', '👀', '🙌', '😅', '🤣', '😭', '😬', '🤝', '💪'];
 
 export type LightboxItem = { message: Message; attachment: Attachment };
@@ -68,8 +74,15 @@ function TextBody(props: { text: string }) {
       </div>
       {url && (
         <Confirm
-          title="Open link?"
-          text={`Opening links reveals your IP address to the website (it is not routed through the Session network): ${url}`}
+          title="Open URL"
+          text={
+            <>
+              {t('urlOpenDescription', { url })}
+              <br />
+              <br />
+              <small>Websites are not reached through the Session network: the site will see your IP address.</small>
+            </>
+          }
           confirm="Open"
           onClose={() => setUrl(null)}
           onConfirm={() => window.open(url, '_blank', 'noopener,noreferrer')}
@@ -187,6 +200,139 @@ function AttachmentView(props: { client: SessionClient; message: Message; att: A
   );
 }
 
+function ClickToTrustSender(props: { client: SessionClient; message: Message }) {
+  const first = props.message.attachments[0]?.contentType ?? '';
+  const fileType = isAudio(first) ? 'audio' : isImage(first) || isVideo(first) ? 'media' : 'file';
+  return (
+    <button class="trust-sender" data-testid="click-to-download" onClick={() => showAutoDownloadDialog(props.client, props.message.convoId)}>
+      <Image size={16} />
+      <span>{tStripped('attachmentsClickToDownload', { file_type: fileType })}</span>
+    </button>
+  );
+}
+
+type Overlay = null | { kind: 'menu'; x?: number; y?: number; anchor?: Anchor } | { kind: 'react'; anchor: Anchor };
+
+function ReactionPanel(props: { anchor: Anchor; onPick: (emoji: string) => void; onClose: () => void }) {
+  return (
+    <Popover anchor={props.anchor} onClose={props.onClose} class="react-panel" testId="reaction-panel">
+      {[...RECENT_REACTIONS, ...MORE_REACTIONS].map(e => (
+        <button
+          key={e}
+          onClick={() => {
+            props.onClose();
+            props.onPick(e);
+          }}
+        >
+          {e}
+        </button>
+      ))}
+    </Popover>
+  );
+}
+
+/** session-desktop useDeleteMessagesCb: "Delete on this device only" / "Delete for everyone" (Note to Self: "on all my devices") */
+function DeleteMessageDialog(props: { client: SessionClient; message: Message; onClose: () => void }) {
+  const { client, message: m } = props;
+  const nts = m.convoId === client.sessionId;
+  const canEveryone = client.canDeleteForEveryone(m.id);
+  const [choice, setChoice] = useState<'device' | 'everyone'>(canEveryone && !nts ? 'everyone' : 'device');
+  return (
+    <Modal title="Delete Message" onClose={props.onClose}>
+      <p class="muted confirm-text">{t('deleteMessageConfirm')}</p>
+      <div class="radio-list">
+        <label class="radio-row">
+          <input type="radio" name="delete-type" checked={choice === 'device'} onChange={() => setChoice('device')} data-testid="input-deleteMessageDeviceOnly" />
+          <span>Delete on this device only</span>
+        </label>
+        <label class={`radio-row ${canEveryone ? '' : 'disabled'}`}>
+          <input
+            type="radio"
+            name="delete-type"
+            checked={choice === 'everyone'}
+            disabled={!canEveryone}
+            onChange={() => setChoice('everyone')}
+            data-testid={nts ? 'input-deleteMessageDevicesAll' : 'input-deleteMessageEveryone'}
+          />
+          <span>{nts ? 'Delete on all my devices' : 'Delete for everyone'}</span>
+        </label>
+      </div>
+      {!canEveryone && <p class="muted small">{t(nts ? 'deleteMessageNoteToSelfWarning' : 'deleteMessageWarning')}</p>}
+      <div class="row-end">
+        <button class="btn ghost" onClick={props.onClose} data-testid="confirm-cancel">
+          Cancel
+        </button>
+        <button
+          class="btn danger"
+          data-testid="confirm-ok"
+          onClick={() => {
+            props.onClose();
+            if (choice === 'device') {
+              client.deleteForMe(m.id);
+              toast(tStripped('deleteMessageDeleted'));
+            } else {
+              void client
+                .deleteForEveryone(m.id)
+                .then(() => toast(tStripped('deleteMessageDeleted')))
+                .catch(e => toast((e as Error).message, 'error'));
+            }
+          }}
+        >
+          Delete
+        </button>
+      </div>
+    </Modal>
+  );
+}
+
+function MessageInfo(props: { client: SessionClient; message: Message; onClose: () => void }) {
+  const { client, message: m } = props;
+  return (
+    <Modal title="Message Info" onClose={props.onClose}>
+      <dl class="info-list">
+        <dt>From</dt>
+        <dd>
+          {client.authorName(m.author)}
+          <div class="mono small break selectable">{m.author}</div>
+        </dd>
+        <dt>Sent</dt>
+        <dd>{new Date(m.sentAt).toLocaleString()}</dd>
+        {!m.outgoing && (
+          <>
+            <dt>Received</dt>
+            <dd>{new Date(m.receivedAt).toLocaleString()}</dd>
+          </>
+        )}
+        {m.expirationMode && (
+          <>
+            <dt>Disappearing</dt>
+            <dd>
+              {formatTimer(m.expirationSeconds ?? 0)} after {m.expirationMode === 'deleteAfterRead' ? 'read' : 'send'}
+              {m.expiresAt ? ` (${new Date(m.expiresAt).toLocaleString()})` : ''}
+            </dd>
+          </>
+        )}
+        {m.attachments.map(a => (
+          <Fragment key={a.id}>
+            <dt>Attachment</dt>
+            <dd>
+              {a.fileName ?? a.contentType} · {formatBytes(a.size)}
+              {a.width ? ` · ${a.width}×${a.height}` : ''}
+              {a.durationMs ? ` · ${formatDuration(a.durationMs)}` : ''}
+            </dd>
+          </Fragment>
+        ))}
+        {m.error && (
+          <>
+            <dt>Error</dt>
+            <dd class="error-text">{m.error}</dd>
+          </>
+        )}
+      </dl>
+    </Modal>
+  );
+}
+
 export function MessageItem(props: {
   client: SessionClient;
   message: Message;
@@ -198,30 +344,102 @@ export function MessageItem(props: {
 }) {
   const { client, message: m } = props;
   const now = useNow(m.expiresAt ? 1000 : 60000);
-  const [menu, setMenu] = useState(false);
-  const [moreReacts, setMoreReacts] = useState(false);
-  const [confirmDel, setConfirmDel] = useState<null | 'me' | 'everyone'>(null);
+  const [overlay, setOverlay] = useState<Overlay>(null);
+  const [confirmDel, setConfirmDel] = useState(false);
   const [info, setInfo] = useState(false);
   const group = isGroup(m.convoId);
   const authorIsAdmin = group && client.groups.membersOf(m.convoId).find(x => x.sessionId === m.author)?.admin;
   const quoted = m.quote ? client.getMessages(m.convoId).find(x => x.sentAt === m.quote!.id && x.author === m.quote!.author) : undefined;
-  const visualMedia = m.attachments.filter(a => (isImage(a.contentType) || isVideo(a.contentType)) && a.flags !== 1);
-  const others = m.attachments.filter(a => !visualMedia.includes(a));
+  // attachments of 1:1 chats only download once that chat is trusted ("Auto Download")
+  const untrusted = !m.outgoing && m.attachments.some(a => !a.local) && !client.isTrustedForDownload(m.convoId);
+  const visualMedia = untrusted ? [] : m.attachments.filter(a => (isImage(a.contentType) || isVideo(a.contentType)) && a.flags !== 1);
+  const others = untrusted ? [] : m.attachments.filter(a => !visualMedia.includes(a));
+  // no reactions in message requests (session-desktop hasReactions)
+  const canReact = client.canReact(m.convoId) && !m.deleted;
+  const rowClass = `msg-row ${m.outgoing ? 'out' : 'in'} ${props.grouped ? 'grouped' : ''}`;
+  const react = (emoji: string) => void client.react(m.id, emoji).catch(err => toast((err as Error).message, 'error'));
+
+  // session-desktop MessageContextMenu (+ Forward, which the mobile apps have)
+  const menuItems = (): Array<MenuItem> => {
+    const del: MenuItem = { key: 'delete', label: 'Delete', icon: Trash2, danger: true, onSelect: () => setConfirmDel(true) };
+    if (m.deleted) return [del];
+    const items: Array<MenuItem> = [];
+    if (m.outgoing && m.status === 'failed') items.push({ key: 'resend', label: 'Resend', icon: RefreshCw, onSelect: () => void client.resend(m.id) });
+    if (!untrusted && m.attachments.some(a => a.local)) {
+      items.push({
+        key: 'save',
+        label: 'Save',
+        icon: Download,
+        onSelect: () => {
+          for (const a of m.attachments) if (a.local) void saveAttachment(client, m, a);
+        },
+      });
+    }
+    items.push({ key: 'reply', label: 'Reply', icon: Reply, onSelect: props.onReply });
+    if (m.body) items.push({ key: 'copy', label: 'Copy', icon: Copy, onSelect: () => void copyText(m.body!).then(() => toast('Copied')) });
+    if (m.body || m.attachments.length) items.push({ key: 'forward', label: 'Forward', icon: Forward, onSelect: props.onForward });
+    items.push({ key: 'info', label: 'Info', icon: Info, onSelect: () => setInfo(true) });
+    if (!m.outgoing && isSessionId(m.author)) {
+      items.push({ key: 'copy-id', label: 'Copy Account ID', icon: Copy, onSelect: () => void copyText(m.author).then(() => toast('Copied')) });
+    }
+    items.push(del);
+    return items;
+  };
+  const quickReactions = canReact ? (
+    <div class="quick-reacts">
+      {RECENT_REACTIONS.map(e => (
+        <button
+          key={e}
+          onClick={() => {
+            setOverlay(null);
+            react(e);
+          }}
+        >
+          {e}
+        </button>
+      ))}
+    </div>
+  ) : null;
+
+  const dialogs = (
+    <>
+      {overlay?.kind === 'menu' && <ContextMenu x={overlay.x} y={overlay.y} anchor={overlay.anchor} items={menuItems()} header={quickReactions} onClose={() => setOverlay(null)} />}
+      {overlay?.kind === 'react' && <ReactionPanel anchor={overlay.anchor} onPick={react} onClose={() => setOverlay(null)} />}
+      {confirmDel &&
+        (m.deleted ? (
+          <Confirm
+            title="Delete Message"
+            text={t('deleteMessageConfirm')}
+            confirm="Delete"
+            danger
+            onClose={() => setConfirmDel(false)}
+            onConfirm={() => client.deleteForMe(m.id)}
+          />
+        ) : (
+          <DeleteMessageDialog client={client} message={m} onClose={() => setConfirmDel(false)} />
+        ))}
+      {info && <MessageInfo client={client} message={m} onClose={() => setInfo(false)} />}
+    </>
+  );
+  const onContextMenu = (e: MouseEvent) => {
+    e.preventDefault();
+    setOverlay({ kind: 'menu', x: e.clientX, y: e.clientY });
+  };
 
   if (m.deleted) {
     return (
-      <div class={`msg-row ${m.outgoing ? 'out' : 'in'} ${props.grouped ? 'grouped' : ''}`}>
-        <div class="bubble deleted">This message was deleted</div>
+      <div class={rowClass} data-testid="message" onContextMenu={onContextMenu}>
+        <div class="bubble deleted with-icon" data-testid="deleted-message">
+          <Trash2 size={14} /> {t(m.deletedLocally ? 'deleteMessageDeletedLocally' : 'deleteMessageDeletedGlobally')}
+        </div>
+        {dialogs}
       </div>
     );
   }
 
   const reactions = Object.entries(m.reactions ?? {}).filter(([, who]) => who.length);
   return (
-    <div class={`msg-row ${m.outgoing ? 'out' : 'in'} ${props.grouped ? 'grouped' : ''}`} data-testid="message" onContextMenu={e => {
-      e.preventDefault();
-      setMenu(true);
-    }}>
+    <div class={rowClass} data-testid="message" onContextMenu={onContextMenu}>
       {group && !m.outgoing && <div class="msg-avatar">{!props.grouped && <Avatar client={client} id={m.author} size={30} name={client.authorName(m.author)} />}</div>}
       <div class="msg-col">
         {props.showAuthor && !props.grouped && (
@@ -234,7 +452,8 @@ export function MessageItem(props: {
             )}
           </div>
         )}
-        <div class={`bubble ${visualMedia.length && !m.body && !others.length && !m.quote ? 'media-only' : ''}`}>
+        {untrusted && <ClickToTrustSender client={client} message={m} />}
+        <div class={`bubble ${visualMedia.length && !m.body && !others.length && !m.quote ? 'media-only' : ''} ${untrusted && !m.body && !m.quote ? 'hidden' : ''}`}>
           {m.quote && (
             <div class="quote">
               <div class="quote-author">{m.quote.author === client.sessionId ? 'You' : client.authorName(m.quote.author)}</div>
@@ -265,7 +484,7 @@ export function MessageItem(props: {
               </div>
               <div class="muted small">Community invitation — communities are not supported by this web client yet.</div>
               {m.invite.url && (
-                <button class="btn ghost small" onClick={() => void copyText(m.invite!.url!).then(() => toast('Link copied'))}>
+                <button class="btn ghost small" onClick={() => void copyText(m.invite!.url!).then(() => toast('Copied'))}>
                   Copy link
                 </button>
               )}
@@ -280,21 +499,30 @@ export function MessageItem(props: {
             )}
             <span>{formatClock(m.sentAt)}</span>
             {m.outgoing && (
-              <span class={`status ${m.status}`} title={m.status === 'failed' ? m.error : m.status}>
-                {m.status === 'sending' ? <Clock size={13} /> : m.status === 'failed' ? <CircleAlert size={13} /> : m.status === 'read' ? <CheckCheck size={14} /> : <Check size={14} />}
+              <span
+                class={`status ${m.status}`}
+                title={m.status === 'failed' ? 'Failed to send' : m.status === 'read' ? 'Read' : m.status === 'sending' ? 'Sending' : 'Sent'}
+              >
+                {m.status === 'sending' ? <CircleEllipsis size={13} /> : m.status === 'failed' ? <TriangleAlert size={13} /> : m.status === 'read' ? <Eye size={13} /> : <CircleCheck size={13} />}
               </span>
             )}
           </div>
         </div>
         {m.status === 'failed' && (
-          <button class="link-btn small error-text" onClick={() => void client.resend(m.id)}>
-            Failed to send — retry
+          <button class="link-btn small error-text" title={m.error} onClick={() => void client.resend(m.id)} data-testid="failed-to-send">
+            Failed to send
           </button>
         )}
         {reactions.length > 0 && (
           <div class="reactions">
             {reactions.map(([emoji, who]) => (
-              <button key={emoji} class={`reaction ${who.includes(client.sessionId) ? 'mine' : ''}`} title={who.map(w => client.authorName(w)).join(', ')} onClick={() => void client.react(m.id, emoji)}>
+              <button
+                key={emoji}
+                class={`reaction ${who.includes(client.sessionId) ? 'mine' : ''}`}
+                title={who.map(w => (w === client.sessionId ? 'You' : client.authorName(w))).join(', ')}
+                disabled={!canReact}
+                onClick={() => react(emoji)}
+              >
                 {emoji} {who.length > 1 ? who.length : ''}
               </button>
             ))}
@@ -302,138 +530,24 @@ export function MessageItem(props: {
         )}
       </div>
       <div class="msg-actions">
-        <button class="icon-btn small" aria-label="React" title="React" onClick={() => setMoreReacts(!moreReacts)}>
-          <SmilePlus size={17} />
-        </button>
+        {canReact && (
+          <button
+            class="icon-btn small"
+            aria-label="React"
+            title="React"
+            onClick={e => setOverlay({ kind: 'react', anchor: anchorOf(e.currentTarget as Element) })}
+          >
+            <SmilePlus size={17} />
+          </button>
+        )}
         <button class="icon-btn small" aria-label="Reply" title="Reply" onClick={props.onReply}>
           <Reply size={17} />
         </button>
-        <button class="icon-btn small" aria-label="More" title="More" onClick={() => setMenu(!menu)}>
+        <button class="icon-btn small" aria-label="More" title="More" onClick={e => setOverlay({ kind: 'menu', anchor: anchorOf(e.currentTarget as Element) })}>
           <Ellipsis size={17} />
         </button>
       </div>
-      {moreReacts && (
-        <div class="react-picker" onMouseLeave={() => setMoreReacts(false)}>
-          {[...QUICK_REACTIONS, ...MORE_REACTIONS].map(e => (
-            <button
-              key={e}
-              onClick={() => {
-                setMoreReacts(false);
-                void client.react(m.id, e).catch(err => toast((err as Error).message, 'error'));
-              }}
-            >
-              {e}
-            </button>
-          ))}
-        </div>
-      )}
-      {menu && (
-        <div class="msg-menu" role="menu" onMouseLeave={() => setMenu(false)}>
-          <div class="quick-reacts">
-            {QUICK_REACTIONS.map(e => (
-              <button
-                key={e}
-                onClick={() => {
-                  setMenu(false);
-                  void client.react(m.id, e);
-                }}
-              >
-                {e}
-              </button>
-            ))}
-          </div>
-          <button role="menuitem" onClick={() => (setMenu(false), props.onReply())}>
-            <Reply size={16} /> Reply
-          </button>
-          {m.body && (
-            <button role="menuitem" onClick={() => (setMenu(false), void copyText(m.body!).then(() => toast('Copied')))}>
-              <Copy size={16} /> Copy text
-            </button>
-          )}
-          {m.attachments.some(a => a.local) && (
-            <button
-              role="menuitem"
-              onClick={() => {
-                setMenu(false);
-                for (const a of m.attachments) if (a.local) void saveAttachment(client, m, a);
-              }}
-            >
-              <Download size={16} /> Save {m.attachments.length > 1 ? 'attachments' : 'attachment'}
-            </button>
-          )}
-          <button role="menuitem" onClick={() => (setMenu(false), props.onForward())}>
-            <Forward size={16} /> Forward
-          </button>
-          <button role="menuitem" onClick={() => (setMenu(false), setInfo(true))}>
-            <Info size={16} /> Message info
-          </button>
-          <button role="menuitem" class="danger" onClick={() => (setMenu(false), setConfirmDel('me'))}>
-            <Trash2 size={16} /> Delete for me
-          </button>
-          {client.canDeleteForEveryone(m.id) && (
-            <button role="menuitem" class="danger" onClick={() => (setMenu(false), setConfirmDel('everyone'))}>
-              <Trash2 size={16} /> Delete for everyone
-            </button>
-          )}
-        </div>
-      )}
-      {confirmDel && (
-        <Confirm
-          title={confirmDel === 'me' ? 'Delete for me?' : 'Delete for everyone?'}
-          text={confirmDel === 'me' ? 'The message is removed from this device only.' : 'The message is deleted for everyone in this conversation.'}
-          confirm="Delete"
-          danger
-          onClose={() => setConfirmDel(null)}
-          onConfirm={() => {
-            if (confirmDel === 'me') client.deleteForMe(m.id);
-            else void client.deleteForEveryone(m.id).catch(e => toast((e as Error).message, 'error'));
-          }}
-        />
-      )}
-      {info && (
-        <Modal title="Message info" onClose={() => setInfo(false)}>
-          <dl class="info-list">
-            <dt>From</dt>
-            <dd>
-              {client.authorName(m.author)}
-              <div class="mono small break">{m.author}</div>
-            </dd>
-            <dt>Sent</dt>
-            <dd>{new Date(m.sentAt).toLocaleString()}</dd>
-            {!m.outgoing && (
-              <>
-                <dt>Received</dt>
-                <dd>{new Date(m.receivedAt).toLocaleString()}</dd>
-              </>
-            )}
-            {m.expirationMode && (
-              <>
-                <dt>Disappearing</dt>
-                <dd>
-                  {formatTimer(m.expirationSeconds ?? 0)} after {m.expirationMode === 'deleteAfterRead' ? 'read' : 'send'}
-                  {m.expiresAt ? ` (${new Date(m.expiresAt).toLocaleString()})` : ''}
-                </dd>
-              </>
-            )}
-            {m.attachments.map(a => (
-              <>
-                <dt>Attachment</dt>
-                <dd>
-                  {a.fileName ?? a.contentType} · {formatBytes(a.size)}
-                  {a.width ? ` · ${a.width}×${a.height}` : ''}
-                  {a.durationMs ? ` · ${formatDuration(a.durationMs)}` : ''}
-                </dd>
-              </>
-            ))}
-            {m.error && (
-              <>
-                <dt>Error</dt>
-                <dd class="error-text">{m.error}</dd>
-              </>
-            )}
-          </dl>
-        </Modal>
-      )}
+      {dialogs}
     </div>
   );
 }
@@ -462,49 +576,30 @@ function SystemIcon(props: { kind: Message['kind'] }) {
 
 export function SystemMessage(props: { client: SessionClient; message: Message }) {
   const { client, message: m } = props;
-  const who = m.outgoing ? 'You' : client.authorName(m.author);
-  let text = '';
-  switch (m.kind) {
-    case 'expiration-update':
-      text =
-        !m.expirationMode || m.expirationMode === 'off' || !m.expirationSeconds
-          ? `${who} turned off disappearing messages.`
-          : `${who} set messages to disappear ${formatTimer(m.expirationSeconds)} after they have been ${m.expirationMode === 'deleteAfterRead' ? 'read' : 'sent'}.`;
-      break;
-    case 'call':
-      text = `Missed call from ${who}. Calls are not supported by Session Web.`;
-      break;
-    case 'media-saved':
-      text = `${who} saved a media item.`;
-      break;
-    case 'screenshot':
-      text = `${who} took a screenshot.`;
-      break;
-    case 'request-accepted':
-      text = `${who} accepted your message request.`;
-      break;
-    case 'group-invite':
-      text = `${who} invited you to join ${m.invite?.name ? `"${m.invite.name}"` : 'a group'}.`;
-      break;
-    case 'group-update':
-      text = `${who} ${m.body ?? 'updated the group'}.`;
-      break;
-    case 'group-kicked':
-      text = 'You were removed from this group.';
-      break;
-    case 'group-destroyed':
-      text = 'This group was deleted by an admin.';
-      break;
-    case 'unsupported':
-      text = `${who} sent a message this version of Session Web cannot display.`;
-      break;
-    default:
-      text = m.body ?? '';
-  }
+  const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
+  const [confirmDel, setConfirmDel] = useState(false);
   return (
-    <div class="system-msg" data-testid="system-message">
+    <div
+      class="system-msg"
+      data-testid={m.kind === 'request-accepted' ? 'message-request-response-message' : 'system-message'}
+      onContextMenu={e => {
+        e.preventDefault();
+        setMenu({ x: e.clientX, y: e.clientY });
+      }}
+    >
       <SystemIcon kind={m.kind} />
-      {text}
+      <span>{systemContent(client, m)}</span>
+      {menu && (
+        <ContextMenu
+          x={menu.x}
+          y={menu.y}
+          items={[{ key: 'delete', label: 'Delete', icon: Trash2, danger: true, onSelect: () => setConfirmDel(true) }]}
+          onClose={() => setMenu(null)}
+        />
+      )}
+      {confirmDel && (
+        <Confirm title="Delete Message" text={t('deleteMessageConfirm')} confirm="Delete" danger onClose={() => setConfirmDel(false)} onConfirm={() => client.deleteForMe(m.id)} />
+      )}
     </div>
   );
 }

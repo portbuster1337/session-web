@@ -1,30 +1,41 @@
-import { useEffect, useMemo, useState } from 'preact/hooks';
+import { useEffect, useState } from 'preact/hooks';
 import type { SessionClient } from '../client/client';
 import type { Conversation } from '../client/types';
-import { Avatar, Modal, Toasts, toast } from './components';
+import { Avatar, ContextMenu, DialogHost, Modal, Toasts, confirmDialog, toast, type MenuItem } from './components';
 import { useClient, useMediaQuery, revokeAllObjectUrls } from './hooks';
 import { ConversationView } from './conversation';
 import { NewConversationDialog, NewGroupDialog, SettingsDialog } from './dialogs';
-import { formatTime, isGroup, snippetFor } from './util';
-import { ArrowLeft, Mail, MessageSquarePlus, Pin, Plus, Timer, Users } from './icons';
+import { conversationActions } from './actions';
+import { previewText } from './systemText';
+import { t } from './strings';
+import { formatTime, isGroup } from './util';
+import { ArrowLeft, EyeOff, MessageSquarePlus, MessageSquareWarning, Pin, Plus, Timer, Users } from './icons';
 
 type DialogState = null | 'new' | 'group' | 'settings' | 'name';
+type MenuState = { x: number; y: number; items: Array<MenuItem> } | null;
 
 export function App(props: { client: SessionClient; onLock: () => void }) {
   const { client } = props;
   useClient(client);
   const [openId, setOpenId] = useState<string | null>(null);
+  // 'requests' is session-desktop's "Message Requests" overlay of the left pane
   const [tab, setTab] = useState<'chats' | 'requests'>('chats');
   const [dialog, setDialog] = useState<DialogState>(null);
   const [query, setQuery] = useState('');
+  const [menu, setMenu] = useState<MenuState>(null);
   const narrow = useMediaQuery('(max-width: 820px)');
 
   useEffect(() => {
-    document.title = client.totalUnread() ? `(${client.totalUnread()}) Session Web` : 'Session Web';
+    const n = client.totalUnread();
+    document.title = n ? `(${n}) Session Web` : 'Session Web';
   });
 
   useEffect(() => {
-    const onOpen = (e: Event) => setOpenId((e as CustomEvent<string>).detail);
+    const onOpen = (e: Event) => {
+      const id = (e as CustomEvent<string>).detail;
+      setTab(client.isIncomingRequest(id) ? 'requests' : 'chats');
+      setOpenId(id);
+    };
     window.addEventListener('open-conversation', onOpen);
     const onFocus = () => client.pollNow();
     window.addEventListener('focus', onFocus);
@@ -40,13 +51,13 @@ export function App(props: { client: SessionClient; onLock: () => void }) {
     const bump = () => (last = Date.now());
     const events = ['mousemove', 'keydown', 'mousedown', 'touchstart', 'wheel'];
     events.forEach(e => window.addEventListener(e, bump, { passive: true }));
-    const t = setInterval(() => {
+    const timer = setInterval(() => {
       const mins = client.settings.autoLockMinutes;
       if (mins > 0 && Date.now() - last > mins * 60000) props.onLock();
     }, 15000);
     return () => {
       events.forEach(e => window.removeEventListener(e, bump));
-      clearInterval(t);
+      clearInterval(timer);
     };
   }, [client]);
 
@@ -58,12 +69,18 @@ export function App(props: { client: SessionClient; onLock: () => void }) {
   client.openConvo = openId;
   const chats = client.conversationList();
   const requests = client.requestList();
-  const list = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    const base = tab === 'chats' ? chats : requests;
-    if (!q) return base;
-    return base.filter(c => client.displayName(c.id).toLowerCase().includes(q) || c.id.includes(q));
-  }, [client.version, tab, query]);
+  const q = query.trim().toLowerCase();
+  const base = tab === 'chats' ? chats : requests;
+  const list = q ? base.filter(c => client.displayName(c.id).toLowerCase().includes(q) || c.id.includes(q)) : base;
+  // like the official apps, the banner only shows while there are unread requests
+  const unreadRequests = client.unreadRequestCount();
+  const showBanner = tab === 'chats' && !q && unreadRequests > 0 && !client.settings.hideMessageRequests;
+
+  const openMenu = (e: MouseEvent, items: Array<MenuItem>) => {
+    e.preventDefault();
+    if (items.length) setMenu({ x: e.clientX, y: e.clientY, items });
+  };
+  const closeIfOpen = (id: string) => () => setOpenId(cur => (cur === id ? null : cur));
 
   const showList = !narrow || !openId;
   const showConvo = !narrow || !!openId;
@@ -73,14 +90,22 @@ export function App(props: { client: SessionClient; onLock: () => void }) {
       {showList && (
         <aside class="sidebar">
           <header class="sidebar-header">
-            <button class="avatar-btn" onClick={() => setDialog('settings')} aria-label="Settings" title="Settings">
-              <Avatar client={client} id={client.sessionId} size={36} name={client.account.displayName || 'You'} />
-            </button>
-            <h1 class="title">{tab === 'chats' ? 'Messages' : 'Message requests'}</h1>
+            {tab === 'requests' ? (
+              <button class="icon-btn" aria-label="Back" data-testid="requests-back" onClick={() => setTab('chats')}>
+                <ArrowLeft size={22} />
+              </button>
+            ) : (
+              <button class="avatar-btn" onClick={() => setDialog('settings')} aria-label="Settings" title="Settings">
+                <Avatar client={client} id={client.sessionId} size={36} name={client.account.displayName || 'You'} />
+              </button>
+            )}
+            <h1 class="title">{tab === 'chats' ? 'Messages' : 'Message Requests'}</h1>
             <NetDot client={client} />
-            <div class="menu-wrap">
-              <NewMenu onNew={() => setDialog('new')} onGroup={() => setDialog('group')} />
-            </div>
+            {tab === 'chats' && (
+              <div class="menu-wrap">
+                <NewMenu onNew={() => setDialog('new')} onGroup={() => setDialog('group')} />
+              </div>
+            )}
           </header>
           <div class="search">
             <input class="input" type="search" placeholder="Search" value={query} onInput={e => setQuery((e.target as HTMLInputElement).value)} aria-label="Search conversations" />
@@ -91,38 +116,61 @@ export function App(props: { client: SessionClient; onLock: () => void }) {
             </div>
           )}
           {client.configNotice() && <div class="banner muted small">{client.configNotice()}</div>}
-          {tab === 'chats' && requests.length > 0 && (
-            <button class="requests-row" onClick={() => setTab('requests')}>
-              <span class="req-icon">
-                <Mail size={20} />
-              </span>
-              <span class="grow">Message requests</span>
-              <span class="badge">{requests.length}</span>
-            </button>
-          )}
-          {tab === 'requests' && (
-            <button class="requests-row back" onClick={() => setTab('chats')}>
-              <ArrowLeft size={18} /> Back to messages
-            </button>
-          )}
-          <nav class="convo-list" aria-label="Conversations">
-            {list.length === 0 && (
-              <div class="empty-list muted">
-                {tab === 'chats' ? (
-                  <>
-                    <p>No conversations yet.</p>
-                    <button class="btn primary" onClick={() => setDialog('new')}>
-                      Start a conversation
-                    </button>
-                  </>
-                ) : (
-                  <p>No pending requests.</p>
-                )}
+          <nav class="convo-list" aria-label={tab === 'chats' ? 'Conversations' : 'Message Requests'}>
+            {showBanner && (
+              <button
+                class="convo-row requests-banner"
+                data-testid="message-request-banner"
+                onClick={() => setTab('requests')}
+                onContextMenu={e => openMenu(e, [{ key: 'hide', label: 'Hide', icon: EyeOff, onSelect: () => client.updateSettings({ hideMessageRequests: true }) }])}
+              >
+                <span class="req-icon">
+                  <MessageSquareWarning size={20} />
+                </span>
+                <span class="convo-text">
+                  <span class="convo-name">Message Requests</span>
+                </span>
+                <span class="badge">{unreadRequests}</span>
+              </button>
+            )}
+            {tab === 'requests' && requests.length === 0 && (
+              <div class="empty-list muted" data-testid="no-requests">
+                {t('messageRequestsNonePending')}
               </div>
             )}
             {list.map(c => (
-              <ConvoRow key={c.id} client={client} convo={c} active={c.id === openId} onOpen={() => setOpenId(c.id)} />
+              <ConvoRow
+                key={c.id}
+                client={client}
+                convo={c}
+                active={c.id === openId}
+                onOpen={() => setOpenId(c.id)}
+                onMenu={e => openMenu(e, conversationActions(client, c.id, { inRequests: tab === 'requests', onGone: closeIfOpen(c.id) }))}
+              />
             ))}
+            {tab === 'requests' && requests.length > 0 && !q && (
+              <div class="clear-all">
+                <button
+                  class="btn danger"
+                  data-testid="clear-all-requests"
+                  onClick={() =>
+                    confirmDialog({
+                      title: 'Clear All',
+                      text: t('messageRequestsClearAllExplanation'),
+                      confirm: 'Clear',
+                      danger: true,
+                      onConfirm: () => {
+                        const ids = new Set(requests.map(r => r.id));
+                        setOpenId(cur => (cur && ids.has(cur) ? null : cur));
+                        void client.clearAllRequests().catch(e => toast((e as Error).message, 'error'));
+                      },
+                    })
+                  }
+                >
+                  Clear All
+                </button>
+              </div>
+            )}
           </nav>
         </aside>
       )}
@@ -135,7 +183,14 @@ export function App(props: { client: SessionClient; onLock: () => void }) {
               <div>
                 <img src="./favicon.svg" alt="" width={72} height={72} class="dim" />
                 <h2>Session Web</h2>
-                <p class="muted">Select a conversation or start a new one.</p>
+                {chats.length === 0 ? (
+                  <>
+                    <p data-testid="empty-conversation-list">{t('conversationsNone')}</p>
+                    <p class="muted">Hit the plus button to start a chat or create a group.</p>
+                  </>
+                ) : (
+                  <p class="muted">Select a conversation or start a new one.</p>
+                )}
                 <p class="muted small">Your Account ID</p>
                 <p class="mono small break selectable">{client.sessionId}</p>
               </div>
@@ -149,7 +204,7 @@ export function App(props: { client: SessionClient; onLock: () => void }) {
           onClose={() => setDialog(null)}
           onOpen={id => {
             setDialog(null);
-            setTab('chats');
+            setTab(client.isIncomingRequest(id) ? 'requests' : 'chats');
             setOpenId(id);
           }}
         />
@@ -172,11 +227,19 @@ export function App(props: { client: SessionClient; onLock: () => void }) {
           onLock={props.onLock}
           onOpen={id => {
             setDialog(null);
+            setTab('chats');
             setOpenId(id);
+          }}
+          onRequests={() => {
+            setDialog(null);
+            setOpenId(null);
+            setTab('requests');
           }}
         />
       )}
       {dialog === 'name' && <DisplayNameDialog client={client} onClose={() => setDialog(null)} />}
+      <DialogHost />
+      {menu && <ContextMenu x={menu.x} y={menu.y} items={menu.items} onClose={() => setMenu(null)} />}
       <Toasts />
     </div>
   );
@@ -204,10 +267,10 @@ function NewMenu(props: { onNew: () => void; onGroup: () => void }) {
       {open && (
         <div class="dropdown" role="menu">
           <button role="menuitem" onClick={props.onNew}>
-            <MessageSquarePlus size={18} /> New message
+            <MessageSquarePlus size={18} /> New Message
           </button>
           <button role="menuitem" onClick={props.onGroup}>
-            <Users size={18} /> Create group
+            <Users size={18} /> Create Group
           </button>
         </div>
       )}
@@ -215,19 +278,21 @@ function NewMenu(props: { onNew: () => void; onGroup: () => void }) {
   );
 }
 
-function ConvoRow(props: { client: SessionClient; convo: Conversation; active: boolean; onOpen: () => void }) {
+function ConvoRow(props: { client: SessionClient; convo: Conversation; active: boolean; onOpen: () => void; onMenu: (e: MouseEvent) => void }) {
   const { client, convo } = props;
   const msgs = client.getMessages(convo.id);
   const last = msgs[msgs.length - 1];
   const typing = client.isTyping(convo.id);
   const name = client.displayName(convo.id);
   const group = isGroup(convo.id);
-  let snippet = last ? snippetFor(last) : convo.id === client.sessionId ? 'Notes, links and files just for you' : '';
-  if (last && group && !last.outgoing && last.kind === 'visible') snippet = `${client.authorName(last.author)}: ${snippet}`;
-  if (last && last.outgoing && last.kind === 'visible') snippet = `You: ${snippet}`;
+  const visible = !!last && last.kind === 'visible' && !last.deleted;
+  let snippet = last ? previewText(client, last) : '';
+  if (visible && group && !last.outgoing) snippet = `${client.authorName(last.author)}: ${snippet}`;
+  if (visible && last.outgoing) snippet = `You: ${snippet}`;
   if (convo.draft) snippet = `Draft: ${convo.draft}`;
+  const unread = convo.unread > 0 || !!convo.markedUnread;
   return (
-    <button class={`convo-row ${props.active ? 'active' : ''} ${convo.unread ? 'unread' : ''}`} onClick={props.onOpen} data-testid={`convo-${convo.id.slice(0, 10)}`}>
+    <button class={`convo-row ${props.active ? 'active' : ''} ${unread ? 'unread' : ''}`} onClick={props.onOpen} onContextMenu={props.onMenu} data-testid={`convo-${convo.id}`}>
       <Avatar client={client} id={convo.id} name={name} size={46} />
       <span class="convo-text">
         <span class="convo-top">
@@ -249,7 +314,11 @@ function ConvoRow(props: { client: SessionClient; convo: Conversation; active: b
               <Timer size={14} />
             </span>
           )}
-          {convo.unread > 0 && <span class="badge">{convo.unread > 99 ? '99+' : convo.unread}</span>}
+          {convo.unread > 0 ? (
+            <span class="badge">{convo.unread > 99 ? '99+' : convo.unread}</span>
+          ) : convo.markedUnread ? (
+            <span class="badge dot" title="Unread" />
+          ) : null}
         </span>
       </span>
     </button>

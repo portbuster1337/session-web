@@ -34,6 +34,12 @@ export type Conversation = {
   unread: number;
   createdAt: number;
   draft?: string;
+  /** started by us or has had messages (session-desktop: activeAt) */
+  active?: boolean;
+  /** media and files from this 1:1 chat download automatically (session-desktop: isTrustedForAttachmentDownload) */
+  autoDownload?: boolean;
+  /** marked unread by the user, or a pending group invite */
+  markedUnread?: boolean;
 };
 
 export type AttachmentState = 'pending' | 'uploading' | 'downloading' | 'ready' | 'failed' | 'expired';
@@ -93,23 +99,28 @@ export type Message = {
   expirationSeconds?: number;
   expiresAt?: number;
   deleted?: boolean;
+  /** "Delete on this device only": shown as "This message was deleted on this device" */
+  deletedLocally?: boolean;
   invite?: { name: string; url?: string };
+  /** group change notices (rendered with the official wording) */
+  update?: { type: 'added' | 'removed' | 'promoted' | 'left' | 'name' | 'avatar'; ids?: Array<string>; name?: string };
 };
 
 export type Settings = {
   readReceipts: boolean;
   typingIndicators: boolean;
-  autoDownloadFromContacts: boolean;
   stripMetadata: boolean;
   notifications: boolean;
   notificationContent: 'none' | 'name' | 'message';
   autoLockMinutes: number;
+  /** the "Message Requests" banner was hidden (it comes back with the next new request) */
+  hideMessageRequests: boolean;
 };
 
 export const DEFAULT_SETTINGS: Settings = {
   readReceipts: false,
   typingIndicators: false,
-  autoDownloadFromContacts: true,
+  hideMessageRequests: false,
   stripMetadata: true,
   notifications: false,
   notificationContent: 'none',

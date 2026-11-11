@@ -1,13 +1,16 @@
 import { useMemo, useState } from 'preact/hooks';
+import type { ComponentChild } from 'preact';
 import type { SessionClient } from '../client/client';
 import type { ExpirationMode, Message } from '../client/types';
 import { DEFAULT_DISAPPEAR_AFTER_READ, DEFAULT_DISAPPEAR_AFTER_SEND, DISAPPEAR_AFTER_READ_OPTIONS, DISAPPEAR_AFTER_SEND_OPTIONS, formatTimer } from '../client/types';
+import type { GroupMember } from '../core/groups';
 import { isSessionId } from '../core/keys';
 import { prepareAvatar } from '../client/media';
-import { Avatar, Confirm, Modal, QrCode, Spinner, Toggle, toast, passwordStrength } from './components';
+import { Avatar, Confirm, Modal, QrCode, Spinner, Toggle, confirmDialog, toast, passwordStrength } from './components';
 import { useClient } from './hooks';
+import { conversationActions, showNicknameDialog, showUnblockDialog } from './actions';
+import { t, tStripped } from './strings';
 import {
-  Ban,
   Bell,
   Camera,
   Copy,
@@ -16,17 +19,19 @@ import {
   Globe,
   KeyRound,
   Lock,
-  LogOut,
+  MessageSquareWarning,
   Pencil,
-  Pin,
   Route,
   Shield,
   ShieldCheck,
+  StickyNote,
   Timer,
   Trash2,
   UserMinus,
   UserPlus,
   UserRound,
+  UserRoundPen,
+  UserRoundX,
   Users,
 } from './icons';
 import { copyText, isGroup } from './util';
@@ -35,43 +40,72 @@ import { requestNotificationPermission } from './platform';
 
 // ------------------------------------------------------------------------------------ new chat
 
+/** session-desktop ONSResolve.onsNameRegex */
+const ONS_NAME = /^\w([\w-]*\w)?$/;
+
+/** session-desktop OverlayMessage: an Account ID or an ONS name */
 export function NewConversationDialog(props: { client: SessionClient; onClose: () => void; onOpen: (id: string) => void }) {
   const { client } = props;
   const [value, setValue] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const v = value.trim().toLowerCase();
+  const open = (id: string) => {
+    client.startConversation(id);
+    props.onOpen(id);
+  };
+  const submit = async () => {
+    setError(null);
+    const v = value.trim().toLowerCase();
+    if (!v) return setError(tStripped('accountIdErrorInvalid'));
+    if (isSessionId(v)) return open(v);
+    // blinded and group ids cannot be messaged directly
+    if (/^(03|05|15|25)[0-9a-f]{64}$/.test(v)) return setError(tStripped('accountIdErrorInvalid'));
+    if (!ONS_NAME.test(v)) return setError(tStripped('onsErrorNotRecognized'));
+    setBusy(true);
+    try {
+      open(await client.resolveOns(v));
+    } catch (e) {
+      const msg = (e as Error).message;
+      setError(tStripped(/not found|Invalid ONS/i.test(msg) ? 'onsErrorNotRecognized' : 'onsErrorUnableToSearch'));
+    } finally {
+      setBusy(false);
+    }
+  };
   return (
-    <Modal title="New message" onClose={props.onClose}>
+    <Modal title="New Message" onClose={props.onClose}>
       <form
-        onSubmit={async e => {
+        onSubmit={e => {
           e.preventDefault();
-          setError(null);
-          setBusy(true);
-          try {
-            let id = v;
-            if (!isSessionId(id)) {
-              if (/^0[0-9a-f]/.test(id) && id.length > 50) throw new Error('That is not a valid Account ID');
-              id = await client.resolveOns(v);
-            }
-            if (id === client.sessionId) {
-              props.onOpen(id);
-              return;
-            }
-            client.startConversation(id);
-            props.onOpen(id);
-          } catch (err) {
-            setError((err as Error).message);
-          } finally {
-            setBusy(false);
-          }
+          void submit();
         }}
       >
-        <p class="muted">Enter an Account ID (starts with 05) or an ONS name.</p>
-        <textarea class="input mono" rows={3} placeholder="Account ID or ONS" value={value} onInput={e => setValue((e.target as HTMLTextAreaElement).value)} autoFocus data-testid="new-convo-input" />
-        {error && <div class="error-text">{error}</div>}
+        <p class="muted">{t('messageNewDescriptionDesktop')}</p>
+        <textarea
+          class="input mono"
+          rows={3}
+          placeholder={tStripped('accountIdOrOnsEnter')}
+          value={value}
+          onInput={e => {
+            setValue((e.target as HTMLTextAreaElement).value);
+            setError(null);
+          }}
+          onKeyDown={e => {
+            if (e.key === 'Enter' && !e.shiftKey) {
+              e.preventDefault();
+              void submit();
+            }
+          }}
+          autoFocus
+          spellcheck={false}
+          data-testid="new-convo-input"
+        />
+        {error && (
+          <div class="error-text" data-testid="new-convo-error">
+            {error}
+          </div>
+        )}
         <div class="row-end">
-          <button class="btn primary" disabled={!v || busy}>
+          <button class="btn primary" disabled={!value.trim() || busy}>
             {busy ? <Spinner small /> : 'Next'}
           </button>
         </div>
@@ -85,15 +119,14 @@ export function NewConversationDialog(props: { client: SessionClient; onClose: (
 function MemberPicker(props: { client: SessionClient; selected: Set<string>; onToggle: (id: string) => void; exclude?: Set<string> }) {
   const { client } = props;
   const [q, setQ] = useState('');
-  const contacts = client
-    .conversationList()
-    .filter(c => !isGroup(c.id) && c.id !== client.sessionId && !props.exclude?.has(c.id))
-    .filter(c => !q || client.displayName(c.id).toLowerCase().includes(q.toLowerCase()) || c.id.includes(q.toLowerCase()));
+  const query = q.trim().toLowerCase();
+  const all = client.contactList().filter(c => !props.exclude?.has(c.id));
+  const contacts = all.filter(c => !query || client.displayName(c.id).toLowerCase().includes(query) || c.id.includes(query));
   return (
     <div class="picker">
-      <input class="input" placeholder="Search contacts" value={q} onInput={e => setQ((e.target as HTMLInputElement).value)} />
+      <input class="input" placeholder="Search Contacts" value={q} onInput={e => setQ((e.target as HTMLInputElement).value)} />
       <div class="picker-list">
-        {contacts.length === 0 && <div class="muted small pad">No contacts. Paste Account IDs below.</div>}
+        {all.length === 0 && <div class="muted small pad">{t('contactNone')}. You can paste Account IDs below.</div>}
         {contacts.map(c => (
           <label class="picker-row" key={c.id}>
             <input type="checkbox" checked={props.selected.has(c.id)} onChange={() => props.onToggle(c.id)} />
@@ -107,7 +140,7 @@ function MemberPicker(props: { client: SessionClient; selected: Set<string>; onT
 }
 
 function parseIds(text: string): Array<string> {
-  return [...new Set((text.toLowerCase().match(/05[0-9a-f]{64}/g) ?? []))];
+  return [...new Set(text.toLowerCase().match(/05[0-9a-f]{64}/g) ?? [])];
 }
 
 export function NewGroupDialog(props: { client: SessionClient; onClose: () => void; onCreated: (id: string) => void }) {
@@ -116,10 +149,23 @@ export function NewGroupDialog(props: { client: SessionClient; onClose: () => vo
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [pasted, setPasted] = useState('');
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const ids = [...new Set([...selected, ...parseIds(pasted)])].filter(x => x !== client.sessionId);
   return (
-    <Modal title="Create group" onClose={props.onClose} wide>
-      <input class="input" maxLength={100} placeholder="Group name" value={name} onInput={e => setName((e.target as HTMLInputElement).value)} autoFocus data-testid="group-name" />
+    <Modal title="Create Group" onClose={props.onClose} wide>
+      <input
+        class="input"
+        maxLength={100}
+        placeholder={tStripped('groupNameEnter')}
+        value={name}
+        onInput={e => {
+          setName((e.target as HTMLInputElement).value);
+          setError(null);
+        }}
+        autoFocus
+        data-testid="group-name"
+      />
+      {error && <div class="error-text">{error}</div>}
       <MemberPicker
         client={client}
         selected={selected}
@@ -137,8 +183,12 @@ export function NewGroupDialog(props: { client: SessionClient; onClose: () => vo
       <div class="row-end">
         <button
           class="btn primary"
-          disabled={!name.trim() || busy}
+          disabled={busy}
           onClick={async () => {
+            if (!name.trim()) {
+              setError(tStripped('groupNameEnterPlease'));
+              return;
+            }
             setBusy(true);
             try {
               const id = await client.groups.createGroup(name, ids);
@@ -163,9 +213,12 @@ export function ForwardDialog(props: { client: SessionClient; message: Message; 
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [busy, setBusy] = useState(false);
   const [q, setQ] = useState('');
+  const hasFiles = props.message.attachments.length > 0;
   const targets = client
     .conversationList()
     .filter(c => !(isGroup(c.id) && (client.groups.get(c.id)?.kicked || client.groups.get(c.id)?.destroyed)))
+    // media cannot be sent to someone who has not accepted our message request yet
+    .filter(c => !hasFiles || client.canSendAttachments(c.id))
     .filter(c => !q || client.displayName(c.id).toLowerCase().includes(q.toLowerCase()));
   return (
     <Modal title="Forward to" onClose={props.onClose}>
@@ -214,61 +267,85 @@ export function ForwardDialog(props: { client: SessionClient; message: Message; 
 
 // ------------------------------------------------------------------------------- disappearing
 
+/** session-desktop DisappearingMessagesPage / DisappearingModes / TimeOptions */
 function DisappearingSettings(props: { client: SessionClient; convoId: string }) {
   const { client, convoId } = props;
   const convo = client.convos.get(convoId)!;
+  const group = isGroup(convoId);
   const modes = client.expirationModes(convoId);
+  // Note to Self and groups only have "disappear after send": then only the timer (with "Off") is shown
+  const singleMode = modes.length === 2 ? modes[1] : null;
   const canChange = client.canChangeExpiration(convoId);
   const [mode, setMode] = useState<ExpirationMode>(convo.expirationMode);
-  const [timer, setTimer] = useState<number>(convo.expirationSeconds || (convo.expirationMode === 'deleteAfterRead' ? DEFAULT_DISAPPEAR_AFTER_READ : DEFAULT_DISAPPEAR_AFTER_SEND));
+  const [timer, setTimer] = useState<number>(
+    singleMode
+      ? convo.expirationMode === 'off'
+        ? 0
+        : convo.expirationSeconds
+      : convo.expirationSeconds || (convo.expirationMode === 'deleteAfterRead' ? DEFAULT_DISAPPEAR_AFTER_READ : DEFAULT_DISAPPEAR_AFTER_SEND)
+  );
   const [busy, setBusy] = useState(false);
-  const options = mode === 'deleteAfterRead' ? DISAPPEAR_AFTER_READ_OPTIONS : DISAPPEAR_AFTER_SEND_OPTIONS;
-  const changed = mode !== convo.expirationMode || (mode !== 'off' && timer !== convo.expirationSeconds);
-  const labels: Record<ExpirationMode, { title: string; hint: string }> = {
-    off: { title: 'Off', hint: 'Messages do not disappear' },
-    deleteAfterRead: { title: 'Disappear after read', hint: 'Messages delete after they have been read' },
-    deleteAfterSend: { title: 'Disappear after send', hint: 'Messages delete after they have been sent' },
+  // not while a message request is pending (session-desktop setDisappearingMessagesByConvoId)
+  if (!group && !canChange) return null;
+  const effectiveMode: ExpirationMode = singleMode ? (timer ? singleMode : 'off') : mode;
+  const options = singleMode ? [0, ...DISAPPEAR_AFTER_SEND_OPTIONS] : mode === 'deleteAfterRead' ? DISAPPEAR_AFTER_READ_OPTIONS : DISAPPEAR_AFTER_SEND_OPTIONS;
+  const changed = effectiveMode !== convo.expirationMode || (effectiveMode !== 'off' && timer !== convo.expirationSeconds);
+  const modeLabels: Record<ExpirationMode, { title: string; hint?: string }> = {
+    off: { title: 'Off' },
+    deleteAfterRead: { title: 'Disappear After Read', hint: tStripped('disappearingMessagesDisappearAfterReadDescription') },
+    deleteAfterSend: { title: 'Disappear After Send', hint: tStripped('disappearingMessagesDisappearAfterSendDescription') },
   };
   return (
-    <section class="settings-section">
+    <section class="settings-section" data-testid="disappearing-messages-settings">
       <h3 class="with-icon">
-        <Timer size={18} /> Disappearing messages
+        <Timer size={18} /> Disappearing Messages
       </h3>
-      {!canChange && <p class="muted small">Only group admins can change this setting.</p>}
-      {isGroup(convoId) && <p class="muted small">In groups, messages disappear after they are sent, for everyone.</p>}
-      <div class="radio-list" role="radiogroup">
-        {modes.map(m => (
-          <label class={`radio-row ${!canChange ? 'disabled' : ''}`} key={m}>
-            <input
-              type="radio"
-              name="exp-mode"
-              checked={mode === m}
-              disabled={!canChange}
-              onChange={() => {
-                setMode(m);
-                if (m === 'deleteAfterRead' && !DISAPPEAR_AFTER_READ_OPTIONS.includes(timer)) setTimer(DEFAULT_DISAPPEAR_AFTER_READ);
-                if (m === 'deleteAfterSend' && !DISAPPEAR_AFTER_SEND_OPTIONS.includes(timer)) setTimer(DEFAULT_DISAPPEAR_AFTER_SEND);
-              }}
-            />
-            <span>
-              <span>{labels[m].title}</span>
-              <small class="muted">{labels[m].hint}</small>
-            </span>
-          </label>
-        ))}
-      </div>
-      {mode !== 'off' && (
+      {!singleMode && (
         <>
-          <h4 class="muted small">Timer</h4>
-          <div class="radio-list" role="radiogroup" data-testid="timer-options">
-            {options.map(t => (
-              <label class={`radio-row ${!canChange ? 'disabled' : ''}`} key={t}>
-                <input type="radio" name="exp-timer" checked={timer === t} disabled={!canChange} onChange={() => setTimer(t)} />
-                <span>{formatTimer(t)}</span>
+          <h4 class="muted small">Delete Type</h4>
+          <p class="muted small">{t('disappearingMessagesDescription1')}</p>
+          <div class="radio-list" role="radiogroup">
+            {modes.map(m => (
+              <label class={`radio-row ${!canChange ? 'disabled' : ''}`} key={m}>
+                <input
+                  type="radio"
+                  name="exp-mode"
+                  checked={mode === m}
+                  disabled={!canChange}
+                  onChange={() => {
+                    setMode(m);
+                    if (m === 'deleteAfterRead' && !DISAPPEAR_AFTER_READ_OPTIONS.includes(timer)) setTimer(DEFAULT_DISAPPEAR_AFTER_READ);
+                    if (m === 'deleteAfterSend' && !DISAPPEAR_AFTER_SEND_OPTIONS.includes(timer)) setTimer(DEFAULT_DISAPPEAR_AFTER_SEND);
+                  }}
+                />
+                <span>
+                  <span>{modeLabels[m].title}</span>
+                  {modeLabels[m].hint && <small class="muted">{modeLabels[m].hint}</small>}
+                </span>
               </label>
             ))}
           </div>
         </>
+      )}
+      {(singleMode || mode !== 'off') && (
+        <>
+          <h4 class="muted small">Timer</h4>
+          <div class="radio-list" role="radiogroup" data-testid="timer-options">
+            {options.map(s => (
+              <label class={`radio-row ${!canChange ? 'disabled' : ''}`} key={s}>
+                <input type="radio" name="exp-timer" checked={timer === s} disabled={!canChange} onChange={() => setTimer(s)} />
+                <span>{s ? formatTimer(s) : 'Off'}</span>
+              </label>
+            ))}
+          </div>
+        </>
+      )}
+      {group && (
+        <p class="muted small">
+          {t('disappearingMessagesDescription')}
+          <br />
+          {t('disappearingMessagesOnlyAdmins')}
+        </p>
       )}
       {canChange && (
         <div class="row-end">
@@ -279,8 +356,7 @@ function DisappearingSettings(props: { client: SessionClient; convoId: string })
             onClick={async () => {
               setBusy(true);
               try {
-                await client.setExpiration(convoId, mode, mode === 'off' ? 0 : timer);
-                toast(mode === 'off' ? 'Disappearing messages turned off' : `Messages will disappear ${formatTimer(timer)} after ${mode === 'deleteAfterRead' ? 'being read' : 'being sent'}`);
+                await client.setExpiration(convoId, effectiveMode, effectiveMode === 'off' ? 0 : timer);
               } catch (e) {
                 toast((e as Error).message, 'error');
               } finally {
@@ -298,28 +374,52 @@ function DisappearingSettings(props: { client: SessionClient; convoId: string })
 
 // ------------------------------------------------------------------------- conversation settings
 
-function memberRole(client: SessionClient, groupId: string, m: { sessionId: string; admin: boolean; inviteStatus: number; promotionStatus: number }) {
-  if (m.admin) return { label: 'Admin', cls: 'admin' };
-  if (m.promotionStatus > 0) return { label: 'Promotion pending', cls: 'pending' };
-  if (m.inviteStatus === 1 || m.inviteStatus === 3) return { label: 'Invite pending', cls: 'pending' };
-  if (m.inviteStatus === 2) return { label: 'Invite failed', cls: 'failed' };
-  void client;
-  void groupId;
-  return { label: 'Member', cls: 'member' };
+/** session-desktop MemberListItem localisedStatusFromMemberStatus (statuses as libsession get_status) */
+function memberStatus(m: GroupMember): { text: string; failure: boolean } | null {
+  if (m.removedStatus > 0) return { text: tStripped('groupPendingRemoval'), failure: false };
+  if (m.admin) {
+    switch (m.promotionStatus) {
+      case 0:
+        return null;
+      case 1:
+        return { text: tStripped('adminPromotionSent'), failure: false };
+      case 2:
+        return { text: tStripped('adminPromotionFailed'), failure: true };
+      case 3:
+        return { text: tStripped('adminPromotionNotSent'), failure: false };
+      default:
+        return { text: tStripped('adminPromotionStatusUnknown'), failure: false };
+    }
+  }
+  switch (m.inviteStatus) {
+    case 0:
+      return null;
+    case 1:
+      return { text: tStripped('groupInviteSent'), failure: false };
+    case 2:
+      return { text: tStripped('groupInviteFailed'), failure: true };
+    case 3:
+      return { text: tStripped('groupInviteNotSent'), failure: false };
+    default:
+      return { text: tStripped('groupInviteStatusUnknown'), failure: false };
+  }
 }
 
-function GroupSettings(props: { client: SessionClient; groupId: string; onClosed: () => void }) {
+function GroupSettings(props: { client: SessionClient; groupId: string }) {
   const { client, groupId } = props;
   const d = client.groups.describe(groupId)!;
-  const members = [...client.groups.membersOf(groupId)].sort((a, b) => Number(b.admin) - Number(a.admin) || client.authorName(a.sessionId).localeCompare(client.authorName(b.sessionId)));
+  const groupName = client.displayName(groupId);
+  const members = [...client.groups.membersOf(groupId)].sort(
+    (a, b) => Number(b.admin) - Number(a.admin) || client.authorName(a.sessionId).localeCompare(client.authorName(b.sessionId))
+  );
   const [editing, setEditing] = useState(false);
-  const [name, setName] = useState(client.displayName(groupId));
+  const [name, setName] = useState(groupName);
   const [desc, setDesc] = useState(d.description ?? '');
   const [adding, setAdding] = useState(false);
   const [toAdd, setToAdd] = useState<Set<string>>(new Set());
   const [pasted, setPasted] = useState('');
-  const [confirm, setConfirm] = useState<null | { kind: 'remove' | 'promote'; id: string } | 'leave' | 'destroy'>(null);
   const [busy, setBusy] = useState(false);
+  const canManage = d.admin && !d.kicked && !d.destroyed;
   const run = async (fn: () => Promise<void>, ok?: string) => {
     setBusy(true);
     try {
@@ -336,13 +436,27 @@ function GroupSettings(props: { client: SessionClient; groupId: string; onClosed
       <section class="settings-section">
         {editing ? (
           <div class="stack">
-            <input class="input" value={name} maxLength={100} onInput={e => setName((e.target as HTMLInputElement).value)} />
-            <textarea class="input" rows={2} maxLength={600} placeholder="Description" value={desc} onInput={e => setDesc((e.target as HTMLTextAreaElement).value)} />
+            <h3>Edit Group</h3>
+            <input class="input" value={name} maxLength={100} placeholder={tStripped('groupNameEnter')} onInput={e => setName((e.target as HTMLInputElement).value)} />
+            <textarea class="input" rows={2} maxLength={600} placeholder={tStripped('groupDescriptionEnter')} value={desc} onInput={e => setDesc((e.target as HTMLTextAreaElement).value)} />
             <div class="row-end">
               <button class="btn ghost" onClick={() => setEditing(false)}>
                 Cancel
               </button>
-              <button class="btn primary" disabled={busy || !name.trim()} onClick={() => void run(async () => (await client.groups.renameGroup(groupId, name, desc), setEditing(false)), 'Group updated')}>
+              <button
+                class="btn primary"
+                disabled={busy}
+                onClick={() => {
+                  if (!name.trim()) {
+                    toast(tStripped('groupNameEnterPlease'), 'error');
+                    return;
+                  }
+                  void run(async () => {
+                    await client.groups.renameGroup(groupId, name, desc);
+                    setEditing(false);
+                  });
+                }}
+              >
                 Save
               </button>
             </div>
@@ -350,23 +464,24 @@ function GroupSettings(props: { client: SessionClient; groupId: string; onClosed
         ) : (
           <>
             {d.description && <p class="muted">{d.description}</p>}
-            {d.admin && (
+            {canManage && (
               <div class="row">
                 <button class="btn ghost small with-icon" onClick={() => setEditing(true)}>
-                  <Pencil size={16} /> Edit name & description
+                  <Pencil size={16} /> Edit Group
                 </button>
                 <label class="btn ghost small with-icon">
-                  <Camera size={16} /> Group picture
+                  <Camera size={16} /> Set Group Display Picture
                   <input
                     type="file"
                     accept="image/*"
                     hidden
                     onChange={e => {
                       const f = (e.target as HTMLInputElement).files?.[0];
-                      if (f) void run(async () => {
-                        const p = await prepareAvatar(f);
-                        await client.groups.setGroupAvatar(groupId, p.data);
-                      }, 'Group picture updated');
+                      if (f)
+                        void run(async () => {
+                          const p = await prepareAvatar(f);
+                          await client.groups.setGroupAvatar(groupId, p.data);
+                        });
                     }}
                   />
                 </label>
@@ -377,30 +492,58 @@ function GroupSettings(props: { client: SessionClient; groupId: string; onClosed
       </section>
       <section class="settings-section">
         <h3 class="with-icon">
-          <Users size={18} /> Members ({members.length})
+          <Users size={18} /> Group Members ({members.length})
         </h3>
-        <p class="muted small">Session groups have two roles: admins (who can manage members and settings) and members.</p>
         <div class="member-list">
           {members.map(m => {
-            const role = memberRole(client, groupId, m);
+            const status = memberStatus(m);
             const me = m.sessionId === client.sessionId;
+            const memberName = me ? 'You' : client.authorName(m.sessionId);
             return (
               <div class="member-row" key={m.sessionId} data-testid="member-row">
                 <Avatar client={client} id={m.sessionId} size={34} name={me ? client.account.displayName : m.name ?? client.authorName(m.sessionId)} />
-                <span class="grow">
-                  <span>{me ? 'You' : client.authorName(m.sessionId) || m.name}</span>
-                  <span class={`role-badge ${role.cls}`}>
-                    {m.admin && <Crown size={12} />} {role.label}
-                  </span>
-                </span>
-                {d.admin && !me && (
-                  <span class="row">
-                    {!m.admin && (
-                      <button class="icon-btn small" title="Promote to admin" aria-label="Promote to admin" onClick={() => setConfirm({ kind: 'promote', id: m.sessionId })}>
-                        <Crown size={16} />
-                      </button>
+                <span class="grow member-text">
+                  <span>
+                    {memberName}
+                    {m.admin && (
+                      <span class="role-badge admin">
+                        <Crown size={12} /> Admin
+                      </span>
                     )}
-                    <button class="icon-btn small danger" title="Remove from group" aria-label="Remove from group" onClick={() => setConfirm({ kind: 'remove', id: m.sessionId })}>
+                  </span>
+                  {status && <small class={status.failure ? 'danger-text' : 'muted'}>{status.text}</small>}
+                </span>
+                {canManage && !me && !m.admin && (
+                  <span class="row">
+                    <button
+                      class="icon-btn small"
+                      title="Promote"
+                      aria-label="Promote"
+                      onClick={() =>
+                        confirmDialog({
+                          title: 'Promote',
+                          text: t('adminPromoteDescription', { name: memberName }),
+                          confirm: 'Promote',
+                          onConfirm: () => void run(() => client.groups.promote(groupId, m.sessionId)),
+                        })
+                      }
+                    >
+                      <Crown size={16} />
+                    </button>
+                    <button
+                      class="icon-btn small danger"
+                      title="Remove"
+                      aria-label="Remove"
+                      onClick={() =>
+                        confirmDialog({
+                          title: 'Remove Member',
+                          text: t('groupRemoveDescription', { name: memberName, group_name: groupName }),
+                          confirm: 'Remove',
+                          danger: true,
+                          onConfirm: () => void run(() => client.groups.removeMembers(groupId, [m.sessionId])),
+                        })
+                      }
+                    >
                       <UserMinus size={16} />
                     </button>
                   </span>
@@ -409,9 +552,9 @@ function GroupSettings(props: { client: SessionClient; groupId: string; onClosed
             );
           })}
         </div>
-        {d.admin && !adding && (
+        {canManage && !adding && (
           <button class="btn outline with-icon" onClick={() => setAdding(true)}>
-            <UserPlus size={16} /> Add members
+            <UserPlus size={16} /> Invite Contacts
           </button>
         )}
         {adding && (
@@ -434,14 +577,14 @@ function GroupSettings(props: { client: SessionClient; groupId: string; onClosed
               </button>
               <button
                 class="btn primary"
-                disabled={busy}
+                disabled={busy || !(toAdd.size || parseIds(pasted).length)}
                 onClick={() =>
                   void run(async () => {
                     await client.groups.addMembers(groupId, [...toAdd, ...parseIds(pasted)]);
                     setAdding(false);
                     setToAdd(new Set());
                     setPasted('');
-                  }, 'Members invited')
+                  })
                 }
               >
                 Invite
@@ -450,130 +593,71 @@ function GroupSettings(props: { client: SessionClient; groupId: string; onClosed
           </div>
         )}
       </section>
-      <DisappearingSettings client={client} convoId={groupId} />
-      <section class="settings-section">
-        <button class="btn danger-outline with-icon" onClick={() => setConfirm('leave')}>
-          <LogOut size={16} /> Leave group
-        </button>
-        {d.admin && (
-          <button class="btn danger with-icon" onClick={() => setConfirm('destroy')}>
-            <Trash2 size={16} /> Delete group for everyone
-          </button>
-        )}
-      </section>
-      {confirm === 'leave' && (
-        <Confirm
-          title="Leave group?"
-          text="You will no longer receive messages from this group."
-          confirm="Leave"
-          danger
-          onClose={() => setConfirm(null)}
-          onConfirm={() => void run(async () => (await client.groups.leaveGroup(groupId), props.onClosed()))}
-        />
-      )}
-      {confirm === 'destroy' && (
-        <Confirm
-          title="Delete group for everyone?"
-          text="All members will see that the group was deleted. This cannot be undone."
-          confirm="Delete"
-          danger
-          onClose={() => setConfirm(null)}
-          onConfirm={() => void run(async () => (await client.groups.destroyGroup(groupId), props.onClosed()))}
-        />
-      )}
-      {confirm && typeof confirm === 'object' && (
-        <Confirm
-          title={confirm.kind === 'remove' ? 'Remove member?' : 'Promote to admin?'}
-          text={
-            confirm.kind === 'remove'
-              ? `${client.authorName(confirm.id)} will be removed and lose access to new messages.`
-              : `${client.authorName(confirm.id)} will be able to manage members and group settings. This cannot be undone.`
-          }
-          confirm={confirm.kind === 'remove' ? 'Remove' : 'Promote'}
-          danger={confirm.kind === 'remove'}
-          onClose={() => setConfirm(null)}
-          onConfirm={() =>
-            void run(
-              () => (confirm.kind === 'remove' ? client.groups.removeMembers(groupId, [confirm.id]) : client.groups.promote(groupId, confirm.id)),
-              confirm.kind === 'remove' ? 'Member removed' : 'Promotion sent'
-            )
-          }
-        />
-      )}
     </>
   );
 }
+
+/** actions listed in the settings panel itself (the rest is shown above it) */
+const PANEL_ACTIONS = ['accept', 'unblock', 'block', 'show-nts', 'hide-nts', 'clear-messages', 'delete-conversation', 'delete-contact', 'decline', 'decline-block', 'leave-group', 'delete-group'];
 
 export function ConversationSettings(props: { client: SessionClient; convoId: string; onClose: () => void; onClosed: () => void }) {
   const { client, convoId } = props;
   useClient(client);
   const convo = client.convos.get(convoId);
-  const [nick, setNick] = useState(convo?.nickname ?? '');
-  const [confirm, setConfirm] = useState<null | 'delete' | 'block'>(null);
   if (!convo) return null;
   const group = isGroup(convoId);
   const nts = convoId === client.sessionId;
+  const name = client.displayName(convoId);
+  const gone = () => {
+    props.onClose();
+    props.onClosed();
+  };
+  const actions = conversationActions(client, convoId, { onGone: gone });
+  const pin = actions.find(a => a.key === 'pin');
+  const panelActions = actions.filter(a => PANEL_ACTIONS.includes(a.key));
+  const canNickname = !group && !nts && client.isFriend(convoId);
   return (
-    <Modal title={group ? 'Group settings' : nts ? 'Note to Self' : 'Conversation settings'} onClose={props.onClose} wide class="side">
+    <Modal title="Conversation Settings" onClose={props.onClose} wide class="side">
       <div class="profile-head">
-        <Avatar client={client} id={convoId} size={72} name={client.displayName(convoId)} />
-        <div class="name">{client.displayName(convoId)}</div>
+        <Avatar client={client} id={convoId} size={72} name={name} />
+        <div class="name with-icon" data-testid="settings-name">
+          {name}
+          {canNickname && (
+            <button class="icon-btn small" title="Set Nickname" aria-label="Set Nickname" onClick={() => showNicknameDialog(client, convoId)}>
+              <UserRoundPen size={16} />
+            </button>
+          )}
+        </div>
         {!group && !nts && (
-          <button class="mono small break link-btn with-icon" title="Copy Account ID" onClick={() => void copyText(convoId).then(() => toast('Account ID copied'))}>
+          <button class="mono small break link-btn with-icon" title="Copy Account ID" onClick={() => void copyText(convoId).then(() => toast('Copied'))}>
             {convoId} <Copy size={14} />
           </button>
         )}
       </div>
-      {group ? (
-        <GroupSettings client={client} groupId={convoId} onClosed={props.onClosed} />
-      ) : (
-        <>
-          {!nts && (
-            <section class="settings-section">
-              <h3 class="with-icon">
-                <UserRound size={18} /> Nickname
-              </h3>
-              <p class="muted small">Only you see nicknames.</p>
-              <div class="row">
-                <input class="input grow" maxLength={100} placeholder={convo.name ?? 'Nickname'} value={nick} onInput={e => setNick((e.target as HTMLInputElement).value)} />
-                <button class="btn outline" onClick={() => (client.setNickname(convoId, nick), toast('Nickname saved'))}>
-                  Save
-                </button>
-              </div>
-            </section>
-          )}
-          <DisappearingSettings client={client} convoId={convoId} />
-          <section class="settings-section">
-            <button class="btn ghost with-icon" onClick={() => client.setPinned(convoId, !(convo.priority > 0))}>
-              <Pin size={16} /> {convo.priority > 0 ? 'Unpin conversation' : 'Pin conversation'}
-            </button>
-            {!nts && (
-              <button class="btn ghost with-icon" onClick={() => (convo.blocked ? client.setBlocked(convoId, false) : setConfirm('block'))}>
-                <Ban size={16} /> {convo.blocked ? 'Unblock' : 'Block'}
-              </button>
-            )}
-            <button class="btn danger-outline with-icon" onClick={() => setConfirm('delete')}>
-              <Trash2 size={16} /> {nts ? 'Clear messages' : 'Delete conversation'}
-            </button>
-          </section>
-        </>
+      {group && <GroupSettings client={client} groupId={convoId} />}
+      <DisappearingSettings client={client} convoId={convoId} />
+      {!group && !nts && (
+        <section class="settings-section">
+          <Toggle
+            label="Auto-download Attachments"
+            hint={tStripped('attachmentsAutoDownloadDescription')}
+            checked={!!convo.autoDownload}
+            onChange={v => client.setAutoDownload(convoId, v)}
+          />
+        </section>
       )}
-      {confirm === 'delete' && (
-        <Confirm
-          title={nts ? 'Clear all messages?' : 'Delete conversation?'}
-          text="Messages are removed from this device."
-          confirm="Delete"
-          danger
-          onClose={() => setConfirm(null)}
-          onConfirm={() => {
-            client.deleteConversation(convoId);
-            if (!nts) props.onClosed();
-          }}
-        />
-      )}
-      {confirm === 'block' && (
-        <Confirm title="Block?" text="You will not receive messages from this account." confirm="Block" danger onClose={() => setConfirm(null)} onConfirm={() => client.setBlocked(convoId, true)} />
-      )}
+      <section class="settings-section actions-section">
+        {pin && (
+          <button class="btn ghost with-icon" onClick={pin.onSelect}>
+            {pin.icon && <pin.icon size={16} />} {pin.label}
+          </button>
+        )}
+        {panelActions.map(a => (
+          <button key={a.key} class={`btn ${a.danger ? 'danger-outline' : 'ghost'} with-icon`} onClick={a.onSelect} data-testid={`settings-${a.key}`}>
+            {a.icon && <a.icon size={16} />} {a.label}
+          </button>
+        ))}
+      </section>
     </Modal>
   );
 }
@@ -582,11 +666,17 @@ export function ConversationSettings(props: { client: SessionClient; convoId: st
 
 type Tab = 'profile' | 'privacy' | 'notifications' | 'security' | 'network';
 
-export function SettingsDialog(props: { client: SessionClient; onClose: () => void; onLock: () => void; onOpen: (id: string) => void }) {
+export function SettingsDialog(props: {
+  client: SessionClient;
+  onClose: () => void;
+  onLock: () => void;
+  onOpen: (id: string) => void;
+  onRequests: () => void;
+}) {
   const { client } = props;
   useClient(client);
   const [tab, setTab] = useState<Tab>('profile');
-  const tabs: Array<{ id: Tab; label: string; icon: preact.ComponentChild }> = [
+  const tabs: Array<{ id: Tab; label: string; icon: ComponentChild }> = [
     { id: 'profile', label: 'Profile', icon: <UserRound size={18} /> },
     { id: 'privacy', label: 'Privacy', icon: <Shield size={18} /> },
     { id: 'notifications', label: 'Notifications', icon: <Bell size={18} /> },
@@ -597,18 +687,16 @@ export function SettingsDialog(props: { client: SessionClient; onClose: () => vo
     <Modal title="Settings" onClose={props.onClose} wide class="settings">
       <div class="settings-layout">
         <nav class="settings-nav">
-          {tabs.map(t => (
-            <button key={t.id} class={tab === t.id ? 'active' : ''} onClick={() => setTab(t.id)}>
-              {t.icon} {t.label}
+          {tabs.map(x => (
+            <button key={x.id} class={tab === x.id ? 'active' : ''} onClick={() => setTab(x.id)}>
+              {x.icon} {x.label}
             </button>
           ))}
-          <button
-            onClick={() => {
-              props.onClose();
-              props.onOpen(client.sessionId);
-            }}
-          >
-            <Pencil size={18} /> Note to Self
+          <button onClick={props.onRequests} data-testid="message-requests-settings-menu-item">
+            <MessageSquareWarning size={18} /> Message Requests
+          </button>
+          <button onClick={() => props.onOpen(client.sessionId)}>
+            <StickyNote size={18} /> Note to Self
           </button>
           <button class="lock" onClick={props.onLock}>
             <Lock size={18} /> Lock now
@@ -693,7 +781,7 @@ function ProfileTab(props: { client: SessionClient }) {
           {client.sessionId}
         </p>
         <div class="row">
-          <button class="btn outline small with-icon" onClick={() => void copyText(client.sessionId).then(() => toast('Account ID copied'))}>
+          <button class="btn outline small with-icon" onClick={() => void copyText(client.sessionId).then(() => toast('Copied'))}>
             <Copy size={16} /> Copy
           </button>
           <button class="btn ghost small" onClick={() => setQr(!qr)}>
@@ -712,20 +800,15 @@ function PrivacyTab(props: { client: SessionClient }) {
   return (
     <div>
       <section class="settings-section">
-        <Toggle label="Read receipts" hint="Let people know when you've read their messages. Off by default." checked={s.readReceipts} onChange={v => client.updateSettings({ readReceipts: v })} />
-        <Toggle label="Typing indicators" hint="Show and see when someone is typing in 1:1 chats. Off by default." checked={s.typingIndicators} onChange={v => client.updateSettings({ typingIndicators: v })} />
-        <Toggle
-          label="Download media from contacts automatically"
-          hint="Media from message requests is never downloaded until you accept."
-          checked={s.autoDownloadFromContacts}
-          onChange={v => client.updateSettings({ autoDownloadFromContacts: v })}
-        />
+        <Toggle label="Read Receipts" hint={tStripped('readReceiptsDescription')} checked={s.readReceipts} onChange={v => client.updateSettings({ readReceipts: v })} />
+        <Toggle label="Typing Indicators" hint={tStripped('typingIndicatorsDescription')} checked={s.typingIndicators} onChange={v => client.updateSettings({ typingIndicators: v })} />
         <Toggle
           label="Remove metadata from photos and videos"
           hint="Strips EXIF (camera, GPS location) from photos and location/metadata boxes from MP4/MOV videos before sending."
           checked={s.stripMetadata}
           onChange={v => client.updateSettings({ stripMetadata: v })}
         />
+        <p class="muted small">Media and files from a 1:1 chat are only downloaded after you choose to download them (or turn on “Auto-download Attachments” for that chat).</p>
       </section>
       <section class="settings-section">
         <h3 class="with-icon">
@@ -761,13 +844,14 @@ function NotificationsTab(props: { client: SessionClient }) {
           client.updateSettings({ notifications: v });
         }}
       />
-      <h4 class="muted small">Notification content</h4>
+      <h4 class="muted small">Notification Content</h4>
+      <p class="muted small">{t('notificationsContentDescription')}</p>
       <div class="radio-list">
         {(
           [
-            ['none', 'No name or content'],
-            ['name', 'Name only'],
-            ['message', 'Name and message'],
+            ['message', 'Name and Content'],
+            ['name', 'Name Only'],
+            ['none', 'No Name or Content'],
           ] as const
         ).map(([v, l]) => (
           <label class="radio-row" key={v}>
@@ -839,16 +923,16 @@ function SecurityTab(props: { client: SessionClient; onLock: () => void }) {
           <Lock size={16} /> Lock now
         </button>
       </section>
-      <section class="settings-section">
+      <section class="settings-section" data-testid="blocked-contacts">
         <h3 class="with-icon">
-          <Ban size={18} /> Blocked contacts
+          <UserRoundX size={18} /> Blocked Contacts
         </h3>
-        {blocked.length === 0 && <p class="muted small">Nobody is blocked.</p>}
+        {blocked.length === 0 && <p class="muted small">{t('blockBlockedNone')}</p>}
         {blocked.map(c => (
           <div class="member-row" key={c.id}>
             <Avatar client={client} id={c.id} size={30} />
             <span class="grow">{client.displayName(c.id)}</span>
-            <button class="btn ghost small" onClick={() => client.setBlocked(c.id, false)}>
+            <button class="btn ghost small" onClick={() => showUnblockDialog(client, c.id)}>
               Unblock
             </button>
           </div>

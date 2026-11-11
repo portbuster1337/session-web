@@ -175,6 +175,8 @@ export type ConfigProfile = {
   avatarUrl?: string;
   avatarKey?: Uint8Array;
   updatedAtSeconds: number;
+  /** Note to Self: <0 hidden, >0 pinned */
+  ntsPriority: number;
 };
 
 export function readUserProfile(cfg: ParsedConfig): ConfigProfile {
@@ -189,6 +191,7 @@ export function readUserProfile(cfg: ParsedConfig): ConfigProfile {
     avatarUrl: url && key?.length === 32 ? url : undefined,
     avatarKey: url && key?.length === 32 ? key : undefined,
     updatedAtSeconds: Math.max(t, T),
+    ntsPriority: btInt(d.get('+')),
   };
 }
 

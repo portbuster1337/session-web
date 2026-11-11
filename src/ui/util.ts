@@ -86,8 +86,8 @@ export function isGroup(id: string) {
   return isGroupId(id);
 }
 
-export function snippetFor(m: { kind: string; body?: string; attachments: Array<{ contentType: string; flags?: number }>; deleted?: boolean }): string {
-  if (m.deleted) return 'This message was deleted';
+export function snippetFor(m: { kind: string; body?: string; attachments: Array<{ contentType: string; flags?: number }>; deleted?: boolean; deletedLocally?: boolean }): string {
+  if (m.deleted) return m.deletedLocally ? 'This message was deleted on this device' : 'This message was deleted';
   if (m.body) return m.body;
   const a = m.attachments[0];
   if (a) {

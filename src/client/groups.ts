@@ -40,7 +40,7 @@ import {
 import { encodeFor1o1 } from '../core/protocol';
 import { SessionProtos, num } from '../core/proto';
 import { sodium } from '../core/sodium';
-import { maxSizeMap, TTL, type RetrievedMessage } from '../core/net/swarmApi';
+import { deleteHashesRequest, maxSizeMap, TTL, type RetrievedMessage } from '../core/net/swarmApi';
 import type { Snode } from '../core/net/types';
 import { AttachmentDomain, attachmentEncrypt } from '../core/attachments';
 import { uploadToFileServer } from '../core/net/fileServer';
@@ -64,6 +64,8 @@ export type GroupState = {
   info?: Omit<GroupInfo, 'avatarKey'> & { avatarKey?: Uint8Array };
   invitePending: boolean;
   invitedBy?: string;
+  /** swarm hash of the invite message (removed from our swarm when the invite is deleted) */
+  inviteHash?: string;
   inviteResponseSent: boolean;
   kicked: boolean;
   destroyed: boolean;
@@ -183,15 +185,20 @@ export class GroupManager {
     g.authData = auth;
     g.name = inv.name || g.name;
     g.invitedBy = sender;
+    g.inviteHash = hash;
+    this.c.forgetRemovedGroup(groupId);
     const convo = this.c.getOrCreateConvo(groupId);
     convo.type = 'group';
     convo.name = g.info?.name ?? inv.name ?? convo.name;
     convo.approved = !g.invitePending;
     convo.approvedMe = true;
     convo.hidden = false;
+    convo.active = true;
+    // like session-desktop, so the invite shows in the "Message Requests" banner
+    convo.markedUnread = true;
     convo.lastActivity = Math.max(convo.lastActivity, sentAt);
     this.c.touchConvo(convo);
-    this.c.addSystemMessage(groupId, sender, sentAt, 'group-invite', hash, undefined, { name: inv.name ?? '' });
+    // like session-desktop no message is added: the pending invite is shown by the conversation itself
     this.dirty();
     this.c.emit();
     if (!g.invitePending) void this.pollGroup(groupId).catch(e => this.c.log('warn', `group poll: ${e.message}`));
@@ -210,10 +217,12 @@ export class GroupManager {
     }
     g.adminSeed = seed.slice();
     g.name = p.name || g.name;
+    this.c.forgetRemovedGroup(groupId);
     const convo = this.c.getOrCreateConvo(groupId);
     convo.type = 'group';
     convo.name ??= p.name ?? undefined;
     convo.approved = !g.invitePending;
+    convo.active = true;
     this.c.touchConvo(convo);
     this.dirty();
     this.c.emit();
@@ -257,6 +266,7 @@ export class GroupManager {
       convo.name = g.info?.name ?? e.name ?? convo.name;
       convo.approved = !g.invitePending;
       convo.approvedMe = true;
+      convo.active = true;
       if (e.priority > 0) convo.priority = e.priority;
       if (e.priority < 0) convo.hidden = true;
       this.c.touchConvo(convo);
@@ -270,10 +280,29 @@ export class GroupManager {
     g.invitePending = false;
     const convo = this.c.getOrCreateConvo(groupId);
     convo.approved = true;
+    convo.active = true;
+    convo.hidden = false;
     this.c.touchConvo(convo);
     this.dirty();
     this.c.emit();
     await this.pollGroup(groupId);
+  }
+
+  /** Delete a group invite: the group is forgotten without telling anyone (session-desktop, Android). */
+  async declineInvite(groupId: string) {
+    const g = this.groups.get(groupId);
+    if (!g) return;
+    const hash = g.inviteHash;
+    this.groups.delete(groupId);
+    this.c.rememberRemovedGroup(groupId);
+    this.c.deleteConversation(groupId);
+    this.dirty();
+    this.c.emit();
+    if (hash) {
+      await this.c.net
+        .swarmBatch(this.c.sessionId, () => [deleteHashesRequest(this.c.id, [hash])])
+        .catch(e => this.c.log('warn', `could not remove the group invite from the swarm: ${e.message}`));
+    }
   }
 
   // -------------------------------------------------------------------- polling
@@ -429,8 +458,6 @@ export class GroupManager {
               cc.avatar = { url: m.avatarUrl, key: m.avatarKey, state: 'pending' };
               void this.c.downloadAvatar(m.sessionId);
             }
-            // a group member is not a contact: keep them out of the conversation list
-            cc.hidden = !(this.c.messages.get(m.sessionId)?.length);
             this.c.touchConvo(cc);
           }
         }
@@ -533,8 +560,10 @@ export class GroupManager {
       const ic = u.infoChangeMessage;
       if (!this.verifyAdminSig(g, ic.adminSignature, `INFO_CHANGE${ic.type}${sentAt}`)) return;
       const T = SessionProtos.GroupUpdateInfoChangeMessage.Type;
-      if (ic.type === T.NAME) this.c.addSystemMessage(g.id, sender, sentAt, 'group-update', hash, `renamed the group to "${ic.updatedName ?? ''}"`);
-      else if (ic.type === T.AVATAR) this.c.addSystemMessage(g.id, sender, sentAt, 'group-update', hash, 'updated the group picture');
+      if (ic.type === T.NAME) {
+        const name = ic.updatedName ?? '';
+        this.c.addSystemMessage(g.id, sender, sentAt, 'group-update', hash, name, undefined, undefined, { type: 'name', name });
+      } else if (ic.type === T.AVATAR) this.c.addSystemMessage(g.id, sender, sentAt, 'group-update', hash, undefined, undefined, undefined, { type: 'avatar' });
       else if (ic.type === T.DISAPPEARING_MESSAGES) {
         const secs = ic.updatedExpiration ?? 0;
         this.c.addSystemMessage(g.id, sender, sentAt, 'expiration-update', hash, undefined, undefined, { mode: secs ? 'deleteAfterSend' : 'off', seconds: secs });
@@ -545,16 +574,15 @@ export class GroupManager {
       const mc = u.memberChangeMessage;
       if (!this.verifyAdminSig(g, mc.adminSignature, `MEMBER_CHANGE${mc.type}${sentAt}`)) return;
       const T = SessionProtos.GroupUpdateMemberChangeMessage.Type;
-      const names = (mc.memberSessionIds ?? []).map(id => (id === this.c.sessionId ? 'You' : this.c.authorName(id)));
-      const verb = mc.type === T.ADDED ? 'added' : mc.type === T.REMOVED ? 'removed' : 'promoted';
-      this.c.addSystemMessage(g.id, sender, sentAt, 'group-update', hash, `${verb} ${names.join(', ')}${mc.type === T.PROMOTED ? ' to admin' : ''}`);
+      const type = mc.type === T.ADDED ? 'added' : mc.type === T.REMOVED ? 'removed' : 'promoted';
+      this.c.addSystemMessage(g.id, sender, sentAt, 'group-update', hash, undefined, undefined, undefined, { type, ids: mc.memberSessionIds ?? [] });
       if (mc.type === T.REMOVED && (mc.memberSessionIds ?? []).includes(this.c.sessionId)) this.markKicked(g);
       return;
     }
     if (u.memberLeftMessage || u.memberLeftNotificationMessage) {
       if (sender === this.c.sessionId) return;
-      if (!this.c.getMessages(g.id).some(x => x.author === sender && x.kind === 'group-update' && x.body === 'left the group' && Math.abs(x.sentAt - sentAt) < 5000)) {
-        this.c.addSystemMessage(g.id, sender, sentAt, 'group-update', hash, 'left the group');
+      if (!this.c.getMessages(g.id).some(x => x.author === sender && x.update?.type === 'left' && Math.abs(x.sentAt - sentAt) < 5000)) {
+        this.c.addSystemMessage(g.id, sender, sentAt, 'group-update', hash, undefined, undefined, undefined, { type: 'left', ids: [sender] });
       }
       if (u.memberLeftMessage && g.adminSeed) void this.removeMembers(g.id, [sender], { silent: true }).catch(() => undefined);
       return;
@@ -620,6 +648,7 @@ export class GroupManager {
       await this.sendContent(groupId, this.groupUpdateContent(sentAt + 1, { memberLeftNotificationMessage: {} }, false), sentAt + 1, TTL.CONTENT).catch(() => undefined);
     }
     this.groups.delete(groupId);
+    this.c.rememberRemovedGroup(groupId);
     this.c.deleteConversation(groupId);
     this.dirty();
   }
@@ -704,6 +733,7 @@ export class GroupManager {
     convo.name = trimmed;
     convo.approved = true;
     convo.approvedMe = true;
+    convo.active = true;
     convo.lastActivity = Date.now();
     this.c.touchConvo(convo);
     const sentAt = await this.c.networkNow();
@@ -714,10 +744,7 @@ export class GroupManager {
       membersData,
       extra: members.length ? [this.storeReq(g, GROUP_NS.Messages, encodeForGroup(change, this.c.id, sentAt, groupId, key), TTL.CONTENT)] : [],
     });
-    if (members.length) {
-      const names = members.map(m => this.c.authorName(m));
-      this.c.addSystemMessage(groupId, this.c.sessionId, sentAt, 'group-update', undefined, `added ${names.join(', ')}`);
-    }
+    if (members.length) this.c.addSystemMessage(groupId, this.c.sessionId, sentAt, 'group-update', undefined, undefined, undefined, undefined, { type: 'added', ids: members });
     await Promise.allSettled(members.map(m => this.sendInvite(g, kp.privateKey, m)));
     this.dirty();
     this.c.emit();
@@ -782,7 +809,7 @@ export class GroupManager {
       membersData,
       extra: [this.storeReq(g, GROUP_NS.Messages, encodeForGroup(change, this.c.id, sentAt, groupId, key), TTL.CONTENT)],
     });
-    this.c.addSystemMessage(groupId, this.c.sessionId, sentAt, 'group-update', undefined, `added ${fresh.map(x => this.c.authorName(x)).join(', ')}`);
+    this.c.addSystemMessage(groupId, this.c.sessionId, sentAt, 'group-update', undefined, undefined, undefined, undefined, { type: 'added', ids: fresh });
     await Promise.allSettled(fresh.map(m => this.sendInvite(g, sk, m)));
   }
 
@@ -817,7 +844,7 @@ export class GroupManager {
       extra.push(this.storeReq(g, GROUP_NS.Messages, encodeForGroup(change, this.c.id, sentAt, groupId, key), TTL.CONTENT));
     }
     await this.pushConfigs(g, { keysMsg, infoData: this.infoDataCopy(g), membersData, extra });
-    if (!opts.silent) this.c.addSystemMessage(groupId, this.c.sessionId, sentAt, 'group-update', undefined, `removed ${gone.map(x => this.c.authorName(x)).join(', ')}`);
+    if (!opts.silent) this.c.addSystemMessage(groupId, this.c.sessionId, sentAt, 'group-update', undefined, undefined, undefined, undefined, { type: 'removed', ids: gone });
   }
 
   async renameGroup(groupId: string, name: string, description?: string) {
@@ -837,7 +864,7 @@ export class GroupManager {
       infoData,
       extra: [this.storeReq(g, GROUP_NS.Messages, encodeForGroup(change, this.c.id, sentAt, groupId, this.encKey(g)), TTL.CONTENT)],
     });
-    this.c.addSystemMessage(groupId, this.c.sessionId, sentAt, 'group-update', undefined, `renamed the group to "${trimmed}"`);
+    this.c.addSystemMessage(groupId, this.c.sessionId, sentAt, 'group-update', undefined, trimmed, undefined, undefined, { type: 'name', name: trimmed });
   }
 
   async setGroupAvatar(groupId: string, data: Uint8Array) {
@@ -886,6 +913,7 @@ export class GroupManager {
     setInfoField(infoData, '!', 1);
     await this.pushConfigs(g, { infoData });
     this.groups.delete(groupId);
+    this.c.rememberRemovedGroup(groupId);
     this.c.deleteConversation(groupId);
     this.dirty();
   }

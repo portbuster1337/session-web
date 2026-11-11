@@ -56,8 +56,14 @@ test('groups: create, invite, accept, chat with media, rename, roles, remove; di
   const carol = await newClient('Carol');
   for (const c of [alice, bob, carol]) await waitFor('online', () => c.netStatus === 'online');
 
-  // Bob already knows Alice (approved contact) -> his invite is auto-accepted; Carol gets a request
+  // Bob and Alice are contacts (Bob wrote to Alice, she accepted) -> his invite is accepted
+  // automatically; Carol does not know Alice, so the invite waits in her Message Requests
   bob.startConversation(alice.sessionId);
+  const hiAlice = await bob.sendMessage(alice.sessionId, { body: 'hi Alice' });
+  await waitFor('hi sent', () => hiAlice.status === 'sent');
+  await waitFor('request at alice', () => alice.requestList().some(c => c.id === bob.sessionId));
+  await alice.acceptRequest(bob.sessionId);
+  await waitFor('alice accepted at bob', () => bob.isFriend(alice.sessionId));
 
   const groupId = await alice.groups.createGroup('Web Test Group', [bob.sessionId, carol.sessionId]);
   assert.ok(groupId.startsWith('03'));

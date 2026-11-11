@@ -1,5 +1,5 @@
-import type { ComponentChildren } from 'preact';
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { render, type ComponentChildren } from 'preact';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import qrcode from 'qrcode-generator';
 import type { SessionClient } from '../client/client';
 import { useAvatarUrl } from './hooks';
@@ -26,28 +26,66 @@ export function Avatar(props: { client: SessionClient; id: string; size?: number
   );
 }
 
+/**
+ * Renders its children at the end of <body>, so overlays (menus, dialogs) are never clipped or
+ * covered by the conversation layout and do not inherit styles or events from where they open.
+ */
+export function Portal(props: { children: ComponentChildren }) {
+  const host = useMemo(() => document.createElement('div'), []);
+  useLayoutEffect(() => {
+    document.body.appendChild(host);
+    return () => {
+      render(null, host);
+      host.remove();
+    };
+  }, []);
+  useLayoutEffect(() => {
+    render(<>{props.children}</>, host);
+  });
+  return null;
+}
+
+// only the top-most modal reacts to Escape
+const modalStack: Array<number> = [];
+let modalSeq = 0;
+
 export function Modal(props: { title?: string; onClose: () => void; children: ComponentChildren; wide?: boolean; class?: string }) {
   const ref = useRef<HTMLDivElement>(null);
+  const close = useRef(props.onClose);
+  close.current = props.onClose;
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && props.onClose();
+    const id = ++modalSeq;
+    modalStack.push(id);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && modalStack[modalStack.length - 1] === id) {
+        e.stopPropagation();
+        close.current();
+      }
+    };
     document.addEventListener('keydown', onKey);
-    ref.current?.querySelector<HTMLElement>('input, textarea, button')?.focus();
-    return () => document.removeEventListener('keydown', onKey);
+    ref.current?.querySelector<HTMLElement>('input, textarea, button.btn, button')?.focus();
+    return () => {
+      document.removeEventListener('keydown', onKey);
+      const i = modalStack.indexOf(id);
+      if (i >= 0) modalStack.splice(i, 1);
+    };
   }, []);
   return (
-    <div class="modal-backdrop" onMouseDown={e => e.target === e.currentTarget && props.onClose()}>
-      <div class={`modal ${props.wide ? 'wide' : ''} ${props.class ?? ''}`} ref={ref} role="dialog" aria-modal="true" aria-label={props.title}>
-        {props.title && (
-          <div class="modal-header">
-            <h2>{props.title}</h2>
-            <button class="icon-btn" aria-label="Close" onClick={props.onClose}>
-              <X size={20} />
-            </button>
-          </div>
-        )}
-        <div class="modal-body">{props.children}</div>
+    <Portal>
+      <div class="modal-backdrop" onMouseDown={e => e.target === e.currentTarget && props.onClose()}>
+        <div class={`modal ${props.wide ? 'wide' : ''} ${props.class ?? ''}`} ref={ref} role="dialog" aria-modal="true" aria-label={props.title}>
+          {props.title && (
+            <div class="modal-header">
+              <h2>{props.title}</h2>
+              <button class="icon-btn" aria-label="Close" onClick={props.onClose}>
+                <X size={20} />
+              </button>
+            </div>
+          )}
+          <div class="modal-body">{props.children}</div>
+        </div>
       </div>
-    </div>
+    </Portal>
   );
 }
 
@@ -120,25 +158,176 @@ export function Toasts() {
   );
 }
 
-export function Confirm(props: { title: string; text: string; confirm: string; danger?: boolean; onConfirm: () => void; onClose: () => void }) {
+export function Confirm(props: {
+  title: string;
+  text: ComponentChildren;
+  confirm: string;
+  cancel?: string;
+  danger?: boolean;
+  onConfirm: () => void;
+  onClose: () => void;
+}) {
   return (
     <Modal title={props.title} onClose={props.onClose}>
-      <p class="muted">{props.text}</p>
+      <p class="muted confirm-text">{props.text}</p>
       <div class="row-end">
-        <button class="btn ghost" onClick={props.onClose}>
-          Cancel
+        <button class="btn ghost" onClick={props.onClose} data-testid="confirm-cancel">
+          {props.cancel ?? 'Cancel'}
         </button>
         <button
           class={`btn ${props.danger ? 'danger' : 'primary'}`}
+          data-testid="confirm-ok"
           onClick={() => {
-            props.onConfirm();
             props.onClose();
+            props.onConfirm();
           }}
         >
           {props.confirm}
         </button>
       </div>
     </Modal>
+  );
+}
+
+// ------------------------------------------------------------------------------- dialog host
+
+type DialogRender = (close: () => void) => ComponentChildren;
+let setDialog: ((r: DialogRender | null) => void) | null = null;
+
+/** Shows a dialog above everything (one at a time), e.g. confirmations triggered from menus. */
+export function showDialog(render: DialogRender) {
+  setDialog?.(render);
+}
+
+export function confirmDialog(opts: { title: string; text: ComponentChildren; confirm: string; cancel?: string; danger?: boolean; onConfirm: () => void }) {
+  showDialog(close => <Confirm {...opts} onClose={close} />);
+}
+
+export function DialogHost() {
+  const [render, setRender] = useState<DialogRender | null>(null);
+  useEffect(() => {
+    setDialog = r => setRender(() => r);
+    return () => {
+      setDialog = null;
+    };
+  }, []);
+  return render ? <>{render(() => setRender(null))}</> : null;
+}
+
+// ------------------------------------------------------------------------------ context menu
+
+export type MenuItem = {
+  key: string;
+  label: string;
+  icon?: (props: { size?: number }) => ComponentChildren;
+  danger?: boolean;
+  onSelect: () => void;
+};
+
+export type Anchor = { left: number; top: number; right: number; bottom: number };
+
+export function anchorOf(el: Element): Anchor {
+  const r = el.getBoundingClientRect();
+  return { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+}
+
+/**
+ * A floating layer above everything, kept inside the window: at a point (x, y), or next to an
+ * anchor element (above it when there is room, else below). It closes on an outside click, Escape,
+ * user scrolling outside of it, resizing or leaving the window.
+ */
+export function Popover(props: {
+  x?: number;
+  y?: number;
+  anchor?: Anchor;
+  onClose: () => void;
+  children: ComponentChildren;
+  class?: string;
+  role?: 'menu' | 'dialog';
+  testId?: string;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [pos, setPos] = useState<{ x: number; y: number } | null>(null);
+  const close = useRef(props.onClose);
+  close.current = props.onClose;
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const r = el.getBoundingClientRect();
+    let x = props.x ?? 0;
+    let y = props.y ?? 0;
+    if (props.anchor) {
+      const a = props.anchor;
+      x = a.left;
+      y = a.top - r.height - 6;
+      if (y < 4) y = a.bottom + 6;
+    }
+    setPos({ x: Math.max(4, Math.min(x, window.innerWidth - r.width - 8)), y: Math.max(4, Math.min(y, window.innerHeight - r.height - 8)) });
+  }, [props.x, props.y, props.anchor]);
+  useEffect(() => {
+    const inside = (e: Event) => !!ref.current && e.target instanceof Node && ref.current.contains(e.target);
+    const outside = (e: Event) => !inside(e) && close.current();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        close.current();
+      }
+    };
+    const dismiss = () => close.current();
+    // only the user scrolling closes it (not the list following a newly arrived message)
+    document.addEventListener('mousedown', outside, true);
+    document.addEventListener('wheel', outside, { capture: true, passive: true });
+    document.addEventListener('touchmove', outside, { capture: true, passive: true });
+    document.addEventListener('keydown', onKey, true);
+    window.addEventListener('blur', dismiss);
+    window.addEventListener('resize', dismiss);
+    ref.current?.querySelector<HTMLElement>('button')?.focus({ preventScroll: true });
+    return () => {
+      document.removeEventListener('mousedown', outside, true);
+      document.removeEventListener('wheel', outside, true);
+      document.removeEventListener('touchmove', outside, true);
+      document.removeEventListener('keydown', onKey, true);
+      window.removeEventListener('blur', dismiss);
+      window.removeEventListener('resize', dismiss);
+    };
+  }, []);
+  return (
+    <Portal>
+      <div
+        class={`popover ${props.class ?? ''}`}
+        ref={ref}
+        role={props.role}
+        data-testid={props.testId}
+        style={pos ? { left: `${pos.x}px`, top: `${pos.y}px` } : { left: '0px', top: '0px', visibility: 'hidden' }}
+      >
+        {props.children}
+      </div>
+    </Portal>
+  );
+}
+
+export function ContextMenu(props: { x?: number; y?: number; anchor?: Anchor; items: Array<MenuItem>; onClose: () => void; header?: ComponentChildren }) {
+  return (
+    <Popover x={props.x} y={props.y} anchor={props.anchor} onClose={props.onClose} class="context-menu" role="menu" testId="context-menu">
+      {props.header}
+      {props.items.map(i => {
+        const Icon = i.icon;
+        return (
+          <button
+            key={i.key}
+            role="menuitem"
+            class={i.danger ? 'danger' : ''}
+            data-testid={`menu-${i.key}`}
+            onClick={() => {
+              props.onClose();
+              i.onSelect();
+            }}
+          >
+            {Icon && <Icon size={16} />} {i.label}
+          </button>
+        );
+      })}
+    </Popover>
   );
 }
 

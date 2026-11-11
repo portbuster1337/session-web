@@ -63,30 +63,34 @@ test('full client flow: request, accept, reply, media, reactions, profiles, rest
   await waitFor('alice online', () => alice.netStatus === 'online');
   await waitFor('bob online', () => bob.netStatus === 'online');
 
-  // Alice sets an avatar, starts a conversation with Bob and sends text + a photo
+  // Alice sets an avatar and starts a conversation with Bob: a message request, text only
   await alice.setAvatar(PNG, 'image/png');
   alice.startConversation(bob.sessionId);
+  assert.equal(alice.isOutgoingRequest(bob.sessionId), true);
+  const photoFile = { data: PNG, contentType: 'image/png', fileName: 'red.png', width: 1, height: 1 };
+  await assert.rejects(alice.sendMessage(bob.sessionId, { files: [photoFile] }), /until your Message Request is accepted/);
   const sentText = await alice.sendMessage(bob.sessionId, { body: 'Hello Bob, this is Alice 👋' });
-  const sentPhoto = await alice.sendMessage(bob.sessionId, {
-    body: 'a photo',
-    files: [{ data: PNG, contentType: 'image/png', fileName: 'red.png', width: 1, height: 1 }],
-  });
-  await waitFor('alice messages sent', () => sentText.status === 'sent' && sentPhoto.status === 'sent');
+  await waitFor('alice text sent', () => sentText.status === 'sent');
 
-  // Bob sees a message request from Alice, with her name and avatar
+  // Bob sees a message request from Alice, with her name and avatar, and accepts it
   const req = await waitFor('request at bob', () => bob.requestList().find(c => c.id === alice.sessionId));
-  await waitFor('both messages at bob', () => {
-    const msgs = bob.getMessages(alice.sessionId);
-    return msgs.some(m => m.body === 'Hello Bob, this is Alice 👋') && msgs.some(m => m.body === 'a photo');
-  });
+  await waitFor('text at bob', () => bob.getMessages(alice.sessionId).some(m => m.body === 'Hello Bob, this is Alice 👋'));
   assert.equal(bob.displayName(alice.sessionId), 'Alice Web');
   const bobMsgs = bob.getMessages(alice.sessionId);
   await waitFor('avatar at bob', () => bob.convos.get(alice.sessionId)?.avatar?.state === 'ready');
   assert.deepEqual(await bob.getAvatarBytes(alice.sessionId), PNG);
-  // attachments from requests are not auto-downloaded (privacy); accepting downloads them
-  const photoAtBob = bobMsgs.find(m => m.body === 'a photo')!;
-  assert.equal(photoAtBob.attachments[0].state, 'pending');
   await bob.acceptRequest(req.id);
+  assert.equal(bob.isFriend(alice.sessionId), true);
+
+  // Bob's MessageRequestResponse reaches Alice: now she can send media
+  await waitFor('request accepted at alice', () => alice.isFriend(bob.sessionId));
+  assert.ok(alice.getMessages(bob.sessionId).some(m => m.kind === 'request-accepted' && !m.outgoing));
+  const sentPhoto = await alice.sendMessage(bob.sessionId, { body: 'a photo', files: [photoFile] });
+  await waitFor('alice photo sent', () => sentPhoto.status === 'sent');
+  const photoAtBob = await waitFor('photo at bob', () => bob.getMessages(alice.sessionId).find(m => m.body === 'a photo'));
+  // like the official apps, media of a 1:1 chat downloads after "Click to download media" -> Yes
+  assert.equal(photoAtBob.attachments[0].state, 'pending');
+  bob.setAutoDownload(alice.sessionId, true);
   await waitFor('photo downloaded at bob', () => photoAtBob.attachments[0].state === 'ready');
   assert.deepEqual(await bob.getAttachmentBytes(photoAtBob.attachments[0].id), PNG);
   assert.equal(photoAtBob.attachments[0].contentType, 'image/png');
