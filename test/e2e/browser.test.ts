@@ -392,6 +392,26 @@ test(
       await dlg.waitFor({ state: 'detached' });
     });
 
+    await step('code blocks: the language, colors, and a button that copies exactly the code', async () => {
+      const code = 'def greet(name):\n    return f"hi {name}"  # **not bold** <b>x</b>\n\tdone = True';
+      await alice.getByTestId('composer').fill(`Try this:\n\`\`\`py\n${code}\n\`\`\``);
+      await alice.getByTestId('composer').press('Enter');
+      const atBob = bob.locator('[data-testid=message]', { hasText: 'Try this:' });
+      await atBob.waitFor({ timeout: NET });
+      const block = atBob.getByTestId('code-block');
+      assert.equal(await block.getByTestId('code-language').innerText(), 'Python');
+      assert.equal(await block.locator('pre').innerText(), code, 'the code as sent: no formatting, no HTML');
+      assert.deepEqual(await block.locator('.tok-keyword').allInnerTexts(), ['def', 'return']);
+      assert.deepEqual(await block.locator('.tok-comment').allInnerTexts(), ['# **not bold** <b>x</b>']);
+      assert.equal(await block.locator('strong, b').count(), 0);
+      // the button at the top right copies just the code
+      await bob.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+      await block.getByTestId('copy-code').click();
+      await block.getByTestId('copy-code').getByText('Copied').waitFor();
+      await bob.locator('.toast', { hasText: 'Copied' }).first().waitFor();
+      assert.equal(await bob.evaluate(() => navigator.clipboard.readText()), code);
+    });
+
     await step('bob forwards the photo and the video back to alice (re-encrypted + re-uploaded)', async () => {
       const forward = async (row: Locator) => {
         await row.hover();

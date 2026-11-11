@@ -70,6 +70,13 @@ checked byte for byte against libsession.
   link hides where it goes and nothing is loaded. Formatting starts and ends at word boundaries, so
   `2*3*4` or `snake_case` stay as typed. Messages are sent as typed (the official apps show the
   characters). It can be turned off in Settings → Appearance.
+- **Code blocks** (```` ```py ````, ```` ```js ````, …; anywhere in a message, like Session Desktop's):
+  the language is shown in the block's header (`py` → Python; `c++`, `c#` and `objective-c` work
+  too), with colors for about 30 languages (`src/core/highlight.ts`: Python, JavaScript/TypeScript,
+  shell, JSON, HTML/XML, CSS, C/C++/C#, Java, Kotlin, Go, Rust, Swift, SQL, YAML, diff, …), and
+  the **Copy** button at the top right copies exactly the code. The highlighter only splits code
+  into pieces that are shown as text, and its patterns are bounded so hostile code stays fast. A
+  longer fence (```` ```` ````) can show ```` ``` ```` inside; long lines scroll sideways.
 - **Themes** (Settings → Appearance): the four themes of Session Desktop (Classic Dark and Light,
   Ocean Dark and Light), its seven primary colors and "Auto Dark Mode". The choice is stored
   encrypted with the account, so before unlocking the screens follow the system's light or dark

@@ -130,7 +130,24 @@ export async function copyText(text: string) {
     await navigator.clipboard.writeText(text);
     return true;
   } catch {
-    return false;
+    // (no Clipboard API, e.g. when the page is not served over https: the older way)
+    const area = document.createElement('textarea');
+    area.value = text;
+    area.setAttribute('readonly', '');
+    area.style.position = 'fixed';
+    area.style.opacity = '0';
+    const focused = document.activeElement as HTMLElement | null;
+    document.body.append(area);
+    area.select();
+    let ok = false;
+    try {
+      ok = document.execCommand('copy');
+    } catch {
+      ok = false;
+    }
+    area.remove();
+    focused?.focus?.();
+    return ok;
   }
 }
 

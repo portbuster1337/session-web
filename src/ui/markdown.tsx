@@ -1,10 +1,48 @@
 // Shows a text message with its Markdown formatting (core/markdown.ts). Everything is built as
 // elements from the parsed tree: text is only ever text, never HTML.
-import { useState } from 'preact/hooks';
+import { useEffect, useMemo, useState } from 'preact/hooks';
 import { Fragment, type ComponentChildren } from 'preact';
 import { parseMarkdown, plainBlocks, type Block, type Inline } from '../core/markdown';
-import { Confirm } from './components';
+import { highlight, languageName } from '../core/highlight';
+import { Confirm, toast } from './components';
+import { Check, Copy } from './icons';
 import { t } from './strings';
+import { copyText } from './util';
+
+/** A code block: the language (when one is written after the backticks), a button that copies the code, and the code with colors. */
+function CodeBlock(props: { code: string; lang?: string }) {
+  const tokens = useMemo(() => highlight(props.code, props.lang), [props.code, props.lang]);
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!copied) return;
+    const timer = setTimeout(() => setCopied(false), 2000);
+    return () => clearTimeout(timer);
+  }, [copied]);
+  const copy = (e: MouseEvent) => {
+    e.stopPropagation();
+    void copyText(props.code).then(ok => {
+      if (!ok) return toast('Could not copy the code', 'error');
+      setCopied(true);
+      toast('Copied');
+    });
+  };
+  return (
+    <div class="md-codeblock" data-testid="code-block">
+      <div class="md-code-head">
+        <span class="md-code-lang" data-testid="code-language">
+          {props.lang ? (languageName(props.lang) ?? props.lang) : ''}
+        </span>
+        <button type="button" class={`md-copy ${copied ? 'done' : ''}`} title="Copy code" aria-label="Copy code" onClick={copy} data-testid="copy-code">
+          {copied ? <Check size={14} /> : <Copy size={14} />}
+          <span>{copied ? 'Copied' : 'Copy'}</span>
+        </button>
+      </div>
+      <pre class="md-pre" dir="ltr">
+        <code>{tokens ? tokens.map((tok, i) => (tok.k ? <span key={i} class={`tok-${tok.k}`}>{tok.v}</span> : tok.v)) : props.code}</code>
+      </pre>
+    </div>
+  );
+}
 
 function InlineNodes(props: { nodes: Array<Inline>; onLink: (href: string) => void }): ComponentChildren {
   return props.nodes.map((n, i) => {
@@ -69,11 +107,7 @@ function Blocks(props: { blocks: Array<Block>; onLink: (href: string) => void })
           </p>
         );
       case 'pre':
-        return (
-          <pre key={i} class="md-pre">
-            <code>{b.v}</code>
-          </pre>
-        );
+        return <CodeBlock key={i} code={b.v} lang={b.lang} />;
       case 'quote':
         return (
           <blockquote key={i} class="md-quote">
@@ -103,7 +137,7 @@ function Blocks(props: { blocks: Array<Block>; onLink: (href: string) => void })
 /** A message's text: formatted (unless turned off), with links that open only after confirming. */
 export function MessageText(props: { text: string; formatting?: boolean }) {
   const [url, setUrl] = useState<string | null>(null);
-  const blocks = props.formatting === false ? plainBlocks(props.text) : parseMarkdown(props.text);
+  const blocks = useMemo(() => (props.formatting === false ? plainBlocks(props.text) : parseMarkdown(props.text)), [props.text, props.formatting]);
   return (
     <>
       <div class="body-text md" data-testid="message-text">

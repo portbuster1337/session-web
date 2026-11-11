@@ -32,7 +32,7 @@ function blk(blocks: Array<Block>): string {
         case 'para':
           return b.lines.map(inl).join('\n');
         case 'pre':
-          return `<pre>${b.v}</pre>`;
+          return `<pre${b.lang ? ` ${b.lang}` : ''}>${b.v}</pre>`;
         case 'quote':
           return `<q>${blk(b.c)}</q>`;
         case 'list':
@@ -57,7 +57,7 @@ test('the formatting', () => {
   assert.equal(md('> quoted\n> **line**\nafter'), '<q>quoted\n<b>line</b></q>|after');
   assert.equal(md('- one\n- two\n  - nested\n\n1. first\n2. second'), '<ul><li>one</li><li>two|<ul><li>nested</li></ul></li></ul>|<ol><li 1>first</li><li 2>second</li></ol>');
   assert.equal(md('text\n```\ncode **not bold**\n<b>x</b>\n```\nmore'), 'text|<pre>code **not bold**\n<b>x</b></pre>|more', 'session-desktop code blocks');
-  assert.equal(md('```js\nlet a = 1;```'), '<pre>let a = 1;</pre>');
+  assert.equal(md('```js\nlet a = 1;```'), '<pre js>let a = 1;</pre>');
   assert.equal(md('```const a = 1```'), '<pre>const a = 1</pre>', 'a word right after the backticks is code, not a language');
   assert.equal(md('line one\nline two\n\nafter a blank line'), 'line one\nline two\n\nafter a blank line', 'line breaks stay');
 });
@@ -145,6 +145,39 @@ test('sneaky links are not links (session-desktop isLinkSneaky)', () => {
   );
 });
 
+test('code blocks: the language after the backticks, longer fences, and code kept exactly', () => {
+  // the language: one word on the line of the opening backticks
+  assert.equal(md('```py\nprint("hi")\n```'), '<pre py>print("hi")</pre>');
+  assert.equal(md('```python\ndef f(*args, **kwargs):\n    return _x_\n```'), '<pre python>def f(*args, **kwargs):\n    return _x_</pre>', 'no formatting in code');
+  for (const lang of ['js', 'ts', 'c++', 'c#', 'f#', 'objective-c', 'py3', 'shell-session', 'vb.net', 'JSON']) {
+    assert.equal(md(`\`\`\`${lang}\ncode\n\`\`\``), `<pre ${lang}>code</pre>`, lang);
+  }
+  assert.equal(md('``` py \nx\n```'), '<pre py>x</pre>', 'spaces around the language');
+  // anything else on that line is code: nothing is lost
+  assert.equal(md('```py print(1)\n```'), '<pre>py print(1)</pre>');
+  assert.equal(md('```x = 1\ny = 2\n```'), '<pre>x = 1\ny = 2</pre>');
+  assert.equal(md('```1\nx\n```'), '<pre>1\nx</pre>');
+  assert.equal(md('```ls -la```'), '<pre>ls -la</pre>');
+  // indentation, tabs, blank lines and characters that would be formatting stay as they are
+  assert.equal(md('```\n    indented\n\tTab\n\n  **x** <b>y</b> `z` > q\n- l\n```'), '<pre>    indented\n\tTab\n\n  **x** <b>y</b> `z` > q\n- l</pre>');
+  assert.equal(md('```js\nconst s = `template ${x}`;\n```'), '<pre js>const s = `template ${x}`;</pre>', 'single backticks inside');
+  // a longer fence can show ``` inside
+  assert.equal(md('````md\n```py\nx = 1\n```\n````'), '<pre md>```py\nx = 1\n```</pre>');
+  assert.equal(md('```a````b```'), '<pre>a````b</pre>');
+  // like session-desktop: anywhere in the text, also within a line
+  assert.equal(md('run ```npm i``` now'), 'run|<pre>npm i</pre>|now');
+  assert.equal(md('Here:\n```sh\nls\n```\nThanks!'), 'Here:|<pre sh>ls</pre>|Thanks!');
+  assert.equal(md('```a```b```c```'), '<pre>a</pre>|b|<pre>c</pre>');
+  assert.equal(md('a\n\n```\nx\n```\n\n- one\n  - two'), 'a|<pre>x</pre>|<ul><li>one|<ul><li>two</li></ul></li></ul>');
+  assert.equal(md('```\nx\n   ```'), '<pre>x</pre>', 'indented closing backticks');
+  // not code blocks: unclosed, or nothing inside
+  for (const s of ['```py\nprint(1)', '```', '``````', '```\n```', '```py\n```', '```   ```', 'x ``` y', '`` not a block ``']) {
+    assert.equal(md(s).includes('<pre'), false, s);
+  }
+  assert.equal(md('```py\nprint(1)'), '```py\nprint(1)', 'unclosed: the text as typed');
+  assert.equal(markdownToPlain('Look:\n```py\nprint(1)\n```'), 'Look:\nprint(1)', 'previews show the code, not the backticks or the language');
+});
+
 test('previews and notifications get the text without the formatting characters', () => {
   assert.equal(markdownToPlain('**Hi** _there_, `x` ~~y~~'), 'Hi there, x y');
   assert.equal(markdownToPlain('> quoted\n- a\n- b'), 'quoted\n• a\n• b');
@@ -163,6 +196,11 @@ test('hostile input is handled quickly and without deep recursion', () => {
     '> '.repeat(5000) + 'x',
     Array.from({ length: 2000 }, (_, i) => `${' '.repeat(i % 40)}- item`).join('\n'),
     '```'.repeat(6000),
+    '```a'.repeat(5000),
+    '```\n'.repeat(4900),
+    `${'````'.repeat(2000)}${'```'.repeat(2000)}`,
+    `\`\`\`${'\n'.repeat(19_000)}x\`\`\``,
+    `a${'\n'.repeat(19_000)}b\`\`\`x\`\`\``,
     `https://example.com/${'('.repeat(9000)}`,
     `${'_a'.repeat(8000)}_`,
     'x'.repeat(30_000),

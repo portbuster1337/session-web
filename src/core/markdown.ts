@@ -25,7 +25,8 @@ export type Inline =
 
 export type Block =
   | { t: 'para'; lines: Array<Array<Inline>> }
-  | { t: 'pre'; v: string }
+  /** a code block, with the language written after the opening backticks (```py) */
+  | { t: 'pre'; v: string; lang?: string }
   | { t: 'quote'; c: Array<Block> }
   | { t: 'list'; ordered: boolean; items: Array<{ n: number; c: Array<Block> }> };
 
@@ -354,32 +355,61 @@ function parseBlocks(lines: Array<string>, depth: number): Array<Block> {
   return out;
 }
 
-/**
- * session-desktop MessageBody parsePreTags: ```code``` blocks anywhere, with an optional language
- * word after the opening backticks (only when a line break follows it, so no code is lost)
- */
-const PRE = /```(?:([a-zA-Z]*)\n)?([\s\S]*?)```/g;
+// Code blocks work like session-desktop's (MessageBody parsePreTags): ```code``` anywhere in the
+// text, also within a line. The language is a word right after the opening backticks, on a line
+// of its own (```py, ```c++, ```objective-c); anything else there is code. A block closes with
+// the next run of as many backticks, so ````…```` can show ``` inside. Without a closing run the
+// backticks are just text.
+
+const LANG_LINE = /^[ \t]*([A-Za-z][\w+#.-]{0,31})[ \t]*\n/;
+
+function codeBlock(inner: string): Block | null {
+  const m = LANG_LINE.exec(inner);
+  // (the line break after the opening backticks and before the closing ones is not code)
+  const code = (m ? inner.slice(m[0].length) : inner.replace(/^[ \t]*\n/, '')).replace(/\n[ \t]*$/, '');
+  if (!code.trim()) return null;
+  return m ? { t: 'pre', v: code, lang: m[1] } : { t: 'pre', v: code };
+}
+
+/** runs of three or more backticks: where they start, how long, and the next run as long */
+function fences(text: string): Array<{ pos: number; len: number; next: number }> {
+  const runs: Array<{ pos: number; len: number; next: number }> = [];
+  for (let i = text.indexOf('```'); i >= 0; i = text.indexOf('```', i)) {
+    let n = 3;
+    while (text[i + n] === '`') n++;
+    runs.push({ pos: i, len: n, next: -1 });
+    i += n;
+  }
+  const nextOfLen = new Map<number, number>();
+  for (let k = runs.length - 1; k >= 0; k--) {
+    runs[k].next = nextOfLen.get(runs[k].len) ?? -1;
+    nextOfLen.set(runs[k].len, k);
+  }
+  return runs;
+}
 
 export function parseMarkdown(text: string): Array<Block> {
   const norm = text.replace(/\r\n?/g, '\n');
   if (norm.length > MAX_INPUT) return plainBlocks(norm);
+  const runs = norm.includes('```') ? fences(norm) : [];
   const out: Array<Block> = [];
-  const textPart = (part: string) => {
+  let textStart = 0;
+  let cursor = 0;
+  for (const r of runs) {
+    if (r.pos < cursor || r.next < 0) continue;
+    const close = runs[r.next];
+    const block = codeBlock(norm.slice(r.pos + r.len, close.pos));
+    cursor = close.pos + close.len;
+    if (!block) continue;
     // (like session-desktop: line breaks around a code block are not text of their own)
-    if (!part.replace(/\n/g, '')) return;
-    out.push(...parseBlocks(part.replace(/^\n+|\n+$/g, '').split('\n'), 0));
-  };
-  let last = 0;
-  if (norm.length > 6 && norm.includes('```')) {
-    PRE.lastIndex = 0;
-    for (let m = PRE.exec(norm); m; m = PRE.exec(norm)) {
-      textPart(norm.slice(last, m.index));
-      out.push({ t: 'pre', v: m[2].replace(/\n$/, '') });
-      last = PRE.lastIndex;
-    }
+    const before = norm.slice(textStart, r.pos).trimEnd();
+    if (before.trim()) out.push(...parseBlocks((textStart ? before.replace(/^[ \t]*\n+|^[ \t]+/, '') : before).split('\n'), 0));
+    out.push(block);
+    textStart = cursor;
   }
-  if (last === 0) return parseBlocks(norm.split('\n'), 0);
-  textPart(norm.slice(last));
+  if (!textStart) return parseBlocks(norm.split('\n'), 0);
+  const after = norm.slice(textStart).replace(/^[ \t]*\n+|^[ \t]+/, '');
+  if (after.trim()) out.push(...parseBlocks(after.split('\n'), 0));
   return out;
 }
 

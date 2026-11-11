@@ -2360,17 +2360,209 @@ select.input {
   background: rgba(127, 127, 127, 0.22);
 }
 
-.md-pre {
-  font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
-  font-size: 0.88em;
-  padding: 8px 10px;
-  border-radius: 8px;
-  border: 1px solid currentColor;
-  background: rgba(0, 0, 0, 0.14);
-  white-space: pre;
-  overflow-x: auto;
+/* code blocks: their own colors (GitHub's), the same in sent and received messages */
+:root,
+:root[data-theme='classic-dark'],
+:root[data-theme='ocean-dark'] {
+  --code-bg: #0d1117;
+  --code-head: #161b22;
+  --code-border: #30363d;
+  --code-text: #e6edf3;
+  --code-muted: #8b949e;
+  --code-hover: #262c36;
+  --tok-keyword: #ff7b72;
+  --tok-string: #a5d6ff;
+  --tok-comment: #8b949e;
+  --tok-number: #79c0ff;
+  --tok-literal: #79c0ff;
+  --tok-builtin: #ffa657;
+  --tok-function: #d2a8ff;
+  --tok-type: #ffa657;
+  --tok-tag: #7ee787;
+  --tok-attribute: #79c0ff;
+  --tok-property: #79c0ff;
+  --tok-variable: #ffa657;
+  --tok-meta: #d2a8ff;
+  --tok-inserted: #aff5b4;
+  --tok-inserted-bg: rgba(46, 160, 67, 0.15);
+  --tok-deleted: #ffdcd7;
+  --tok-deleted-bg: rgba(248, 81, 73, 0.15);
+}
+
+:root[data-theme='ocean-dark'] {
+  --code-bg: #1a1c28;
+  --code-head: #202233;
+  --code-border: #3d4a5d;
+  --code-hover: #2b2d40;
+}
+
+:root[data-theme='classic-light'],
+:root[data-theme='ocean-light'] {
+  --code-bg: #f6f8fa;
+  --code-head: #eef1f4;
+  --code-border: #d0d7de;
+  --code-text: #1f2328;
+  --code-muted: #59636e;
+  --code-hover: #dde2e7;
+  --tok-keyword: #cf222e;
+  --tok-string: #0a3069;
+  --tok-comment: #59636e;
+  --tok-number: #0550ae;
+  --tok-literal: #0550ae;
+  --tok-builtin: #953800;
+  --tok-function: #8250df;
+  --tok-type: #953800;
+  --tok-tag: #116329;
+  --tok-attribute: #0550ae;
+  --tok-property: #0550ae;
+  --tok-variable: #953800;
+  --tok-meta: #8250df;
+  --tok-inserted: #116329;
+  --tok-inserted-bg: #dafbe1;
+  --tok-deleted: #82071e;
+  --tok-deleted-bg: #ffebe9;
+}
+
+:root[data-theme='ocean-light'] {
+  --code-bg: #fcffff;
+  --code-head: #e7f3f4;
+  --code-border: #9fcfe0;
+}
+
+.md-codeblock {
   max-width: 100%;
+  min-width: 0;
+  border: 1px solid var(--code-border);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--code-bg);
+  color: var(--code-text);
+  text-align: left;
+}
+
+.md-code-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 26px;
+  padding: 0 3px 0 10px;
+  background: var(--code-head);
+  border-bottom: 1px solid var(--code-border);
+  color: var(--code-muted);
+  font-size: 12px;
+  white-space: nowrap;
+  user-select: none;
+}
+
+.md-code-lang {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.md-copy {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 4px;
+  margin-inline-start: auto;
+  padding: 3px 7px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+}
+
+.md-copy:hover,
+.md-copy:focus-visible {
+  background: var(--code-hover);
+  color: var(--code-text);
+}
+
+.md-copy.done {
+  color: var(--tok-tag);
+}
+
+.md-pre {
+  margin: 0;
+  padding: 8px 10px;
+  font-family: ui-monospace, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace;
+  font-size: 0.86em;
+  line-height: 1.45;
+  white-space: pre;
+  word-break: normal;
+  overflow-wrap: normal;
+  overflow-x: auto;
+  tab-size: 4;
   user-select: text;
+}
+
+.md-pre code {
+  font: inherit;
+}
+
+.tok-keyword {
+  color: var(--tok-keyword);
+}
+
+.tok-string {
+  color: var(--tok-string);
+}
+
+.tok-comment {
+  color: var(--tok-comment);
+  font-style: italic;
+}
+
+.tok-number {
+  color: var(--tok-number);
+}
+
+.tok-literal {
+  color: var(--tok-literal);
+}
+
+.tok-builtin {
+  color: var(--tok-builtin);
+}
+
+.tok-function {
+  color: var(--tok-function);
+}
+
+.tok-type {
+  color: var(--tok-type);
+}
+
+.tok-tag {
+  color: var(--tok-tag);
+}
+
+.tok-attribute {
+  color: var(--tok-attribute);
+}
+
+.tok-property {
+  color: var(--tok-property);
+}
+
+.tok-variable {
+  color: var(--tok-variable);
+}
+
+.tok-meta {
+  color: var(--tok-meta);
+}
+
+.tok-inserted {
+  color: var(--tok-inserted);
+  background: var(--tok-inserted-bg);
+}
+
+.tok-deleted {
+  color: var(--tok-deleted);
+  background: var(--tok-deleted-bg);
 }
 
 .body-text.md del {
