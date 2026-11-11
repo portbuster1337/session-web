@@ -722,7 +722,7 @@ function ProfileTab(props: { client: SessionClient }) {
   return (
     <div>
       <div class="profile-head">
-        <Avatar client={client} id={client.sessionId} size={96} name={client.account.displayName || 'You'} />
+        <Avatar client={client} id={client.sessionId} size={96} name={client.account.displayName} />
         <div class="row">
           <label class="btn ghost small with-icon">
             <Camera size={16} /> {busy ? 'Uploading…' : 'Change picture'}

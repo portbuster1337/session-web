@@ -1,20 +1,43 @@
 import { isGroupId } from '../core/groups';
+import { toHex, utf8 } from '../core/bytes';
+import { sodium } from '../core/sodium';
 
-export function initials(name: string): string {
-  const parts = name.trim().split(/\s+/).filter(Boolean);
-  if (!parts.length) return '?';
-  const chars = [...parts[0]];
-  if (parts.length === 1) return chars.slice(0, 2).join('').toUpperCase();
-  return ([...parts[0]][0] + [...parts[parts.length - 1]][0]).toUpperCase();
+/** session-desktop util/getInitials.ts */
+export function getInitials(name?: string): string | undefined {
+  if (!name || !name.length) return undefined;
+  const upperAndShorten = (str: string) => str.toLocaleUpperCase().slice(0, 2);
+  // an Account ID: its third character
+  if (name.length > 2 && name.startsWith('05')) return upperAndShorten(name[2]);
+  if (name.split(/[-\s]/).length === 1) {
+    if (name.length > 1) {
+      const alphaNum = name.match(/[\p{L}\p{N}]+/u);
+      if (alphaNum) return upperAndShorten(alphaNum[0].slice(0, 2));
+    }
+    return upperAndShorten(name[0]);
+  }
+  return upperAndShorten(
+    name
+      .split(/[-\s]/)
+      .slice(0, 2)
+      .map(n => n.match(/^[\p{L}\p{N}]/u)?.[0] ?? '')
+      .join('')
+  );
 }
 
-const AVATAR_COLORS = ['#ff9b45', '#ff4f6d', '#c86df0', '#4ea7ff', '#43d39e', '#f5c242', '#57c7d4', '#ec6aa8'];
+/** session-desktop COLORS.PRIMARY, in order */
+const PLACEHOLDER_COLORS = ['#31F196', '#57C9FA', '#FAD657', '#FF95EF', '#C993FF', '#FCB159', '#FF9C8E'];
+const colorCache = new Map<string, string>();
 
-/** stable color per account (like Session's placeholder avatars) */
+/** session-desktop AvatarPlaceHolder: the color comes from sha512 of the Account ID */
 export function avatarColor(id: string): string {
-  let h = 0;
-  for (let i = 0; i < id.length; i++) h = (h * 31 + id.charCodeAt(i)) >>> 0;
-  return AVATAR_COLORS[h % AVATAR_COLORS.length];
+  let c = colorCache.get(id);
+  if (!c) {
+    const sha = toHex(sodium().crypto_hash_sha512(utf8(id)));
+    const hash = parseInt(sha.substring(0, 12), 16) || 0;
+    c = hash ? PLACEHOLDER_COLORS[hash % PLACEHOLDER_COLORS.length] : PLACEHOLDER_COLORS[0];
+    colorCache.set(id, c);
+  }
+  return c;
 }
 
 export function shortId(id: string) {

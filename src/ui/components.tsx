@@ -3,22 +3,26 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/ho
 import qrcode from 'qrcode-generator';
 import type { SessionClient } from '../client/client';
 import { useAvatarUrl } from './hooks';
-import { avatarColor, initials } from './util';
+import { avatarColor, getInitials } from './util';
+import { shortenId } from '../client/client';
 import { StickyNote, X } from './icons';
 
 export function Avatar(props: { client: SessionClient; id: string; size?: number; name?: string; badge?: ComponentChildren }) {
   const { client, id } = props;
   const size = props.size ?? 44;
   const url = useAvatarUrl(client, id);
-  const name = props.name ?? (id === client.sessionId ? client.account.displayName || 'You' : client.displayName(id));
+  const name = props.name ?? (id === client.sessionId ? client.account.displayName : client.displayName(id));
   const isNts = id === client.sessionId && props.name === 'Note to Self';
+  // session-desktop: without a name, the placeholder is made from the Account ID
+  const label = getInitials(name && name !== shortenId(id) ? name : id);
+  const fontSize = Math.round(size * ((label?.length ?? 0) > 1 ? 0.4 : 0.5));
   return (
-    <div class="avatar" style={{ width: `${size}px`, height: `${size}px`, fontSize: `${Math.round(size * 0.38)}px` }} aria-hidden="true">
+    <div class="avatar" style={{ width: `${size}px`, height: `${size}px`, fontSize: `${fontSize}px` }} aria-hidden="true">
       {url ? (
         <img src={url} alt="" draggable={false} />
       ) : (
         <span class="avatar-fallback" style={{ background: isNts ? '#00f782' : avatarColor(id) }}>
-          {isNts ? <StickyNote size={Math.round(size * 0.5)} /> : initials(name)}
+          {isNts ? <StickyNote size={Math.round(size * 0.5)} /> : label}
         </span>
       )}
       {props.badge}

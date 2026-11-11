@@ -714,7 +714,8 @@ select.input {
   display: grid;
   place-items: center;
   font-weight: 700;
-  color: #0a0a0a;
+  color: #fff;
+  -webkit-text-stroke: 0.5px #fff;
 }
 
 .main-pane {

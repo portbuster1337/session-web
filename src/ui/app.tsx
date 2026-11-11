@@ -96,7 +96,7 @@ export function App(props: { client: SessionClient; onLock: () => void }) {
               </button>
             ) : (
               <button class="avatar-btn" onClick={() => setDialog('settings')} aria-label="Settings" title="Settings">
-                <Avatar client={client} id={client.sessionId} size={36} name={client.account.displayName || 'You'} />
+                <Avatar client={client} id={client.sessionId} size={36} name={client.account.displayName} />
               </button>
             )}
             <h1 class="title">{tab === 'chats' ? 'Messages' : 'Message Requests'}</h1>
