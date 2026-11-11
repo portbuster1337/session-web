@@ -39,6 +39,7 @@ import { copyText, isGroup } from './util';
 import { requestNotificationPermission } from './platform';
 import { removeAccountFromBrowser } from '../client/accounts';
 import { AppearanceTab } from './appearance';
+import { RelaySettings, transport } from './relays';
 import { DuressSection } from './security';
 
 // ------------------------------------------------------------------------------------ new chat
@@ -1040,13 +1041,35 @@ function NetworkTab(props: { client: SessionClient }) {
   const paths = client.net.getPathsForDisplay();
   const labels = ['Guard', 'Relay', 'Exit'];
   const stats = useMemo(() => client.net.stats, [client.version]);
+  const relay = transport.status;
   return (
     <div>
       <section class="settings-section">
         <h3 class="with-icon">
+          <Globe size={18} /> Relay
+        </h3>
+        <p class="muted small">
+          Browsers cannot connect to Session's service nodes directly, so a relay passes the encrypted connections on. It sees your IP address and which nodes
+          this browser connects to, but cannot read anything: TLS is done here in the browser, and inside it Session's onion encryption.
+        </p>
+        <p class="small" data-testid="relay-status">
+          {relay.state === 'connected' ? (
+            <>
+              Connected through <span class="mono">{relay.relay}</span>
+            </>
+          ) : relay.state === 'failed' ? (
+            <span class="error-text">{relay.error}</span>
+          ) : (
+            'Not connected right now'
+          )}
+        </p>
+        <RelaySettings value={{ relayMode: client.settings.relayMode, customRelays: client.settings.customRelays }} onChange={c => client.updateSettings(c)} />
+      </section>
+      <section class="settings-section">
+        <h3 class="with-icon">
           <Route size={18} /> Onion paths
         </h3>
-        <p class="muted small">Requests leave your browser through the local relay to a guard node, then hop through two more service nodes before reaching their destination. Each hop only knows the previous and next hop.</p>
+        <p class="muted small">Requests leave your browser through the relay to a guard node, then hop through two more service nodes before reaching their destination. Each hop only knows the previous and next hop.</p>
         <p>
           Status: <strong class={`net-${client.netStatus}`}>{client.netStatus}</strong>
           {client.lastError && client.netStatus !== 'online' ? ` (${client.lastError})` : ''}
@@ -1067,10 +1090,7 @@ function NetworkTab(props: { client: SessionClient }) {
           {client.net.poolSource ? ` (${client.net.poolSource === 'snodes' ? 'list agreed on by 3 service nodes' : 'list from a seed node'})` : ''} · onion requests sent:{' '}
           {stats.onionRequests} · failures: {stats.failures}
         </p>
-        <p class="muted small">
-          Every request is built and encrypted in this browser. The local relay only passes the encrypted bytes on to the node this
-          browser picked; it makes no requests of its own and cannot read what it forwards.
-        </p>
+        <p class="muted small">Every request is built and encrypted in this browser; the relay only passes encrypted bytes on to the node this browser picked.</p>
       </section>
     </div>
   );

@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { spawn, ChildProcess } from 'node:child_process';
 import { sodiumReady } from '../../src/core/sodium';
 import { randomBytes, utf8 } from '../../src/core/bytes';
-import { RelayTransport } from '../../src/core/net/relayTransport';
+import { WispTransport } from '../../src/core/net/wispTransport';
 import { MemoryBackend, Vault } from '../../src/core/vault';
 import { SessionClient } from '../../src/client/client';
 import { generateMnemonic, seedFromMnemonic } from '../../src/core/mnemonic';
@@ -17,7 +17,7 @@ const KDF = { ops: 1, mem: 8 * 1024 * 1024 }; // fast KDF for tests only
 
 async function newClient(seed: Uint8Array, name: string | undefined, restoring = false) {
   const vault = await Vault.create(new MemoryBackend(), 'test password', KDF);
-  const c = await SessionClient.createAccount(vault, new RelayTransport(`http://127.0.0.1:${PORT}`), seed, { displayName: name, restoring }, {
+  const c = await SessionClient.createAccount(vault, new WispTransport([`ws://127.0.0.1:${PORT}/wisp/`]), seed, { displayName: name, restoring }, {
     log: (l, m) => {
       if (l === 'warn' || l === 'error') console.log(`[${name ?? 'restored'}:${l}] ${m}`);
     },

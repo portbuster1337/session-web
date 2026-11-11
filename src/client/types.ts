@@ -110,7 +110,16 @@ export type Message = {
 export type ThemeId = 'classic-dark' | 'classic-light' | 'ocean-dark' | 'ocean-light';
 export type PrimaryColor = 'green' | 'blue' | 'yellow' | 'pink' | 'purple' | 'orange' | 'red';
 
+/**
+ * How the browser reaches the network (a Wisp relay): 'auto' is the relay of this computer when
+ * the app is served by server/relay.mjs, else the public relays.
+ */
+export type RelayMode = 'auto' | 'public' | 'local' | 'custom';
+
 export type Settings = {
+  relayMode: RelayMode;
+  /** wss:// relays, tried in order ('custom') */
+  customRelays: Array<string>;
   /** Appearance (session-desktop: theme, primary color, "Auto Dark Mode") */
   theme: ThemeId;
   primaryColor: PrimaryColor;
@@ -126,6 +135,8 @@ export type Settings = {
 };
 
 export const DEFAULT_SETTINGS: Settings = {
+  relayMode: 'auto',
+  customRelays: [],
   theme: 'classic-dark',
   primaryColor: 'green',
   followSystemTheme: false,

@@ -7,13 +7,13 @@
     <meta name="referrer" content="no-referrer" />
     <meta name="description" content="Session Web: a privacy-focused web client for the Session messenger. End-to-end encrypted, onion-routed, encrypted at rest, and compatible with the official apps." />
     <title>Session Web: the Session messenger in your browser</title>
-    <link rel="icon" href="favicon.svg" type="image/svg+xml" />
+    <link rel="icon" href="../favicon.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="style.css" />
   </head>
   <body>
     <header class="top">
       <a class="brand" href="./">
-        <img src="favicon.svg" alt="" width="32" height="32" />
+        <img src="../favicon.svg" alt="" width="32" height="32" />
         <span>Session Web</span>
       </a>
       <nav aria-label="Sections">
@@ -22,6 +22,7 @@
         <a href="#duress">Duress passwords</a>
         <a href="#start">Get started</a>
         <a href="https://codeberg.org/portbuster/session-web">Source</a>
+        <a class="nav-open" href="../">Open Session Web</a>
       </nav>
     </header>
 
@@ -34,7 +35,7 @@
             browser: messages are end-to-end encrypted and onion-routed, everything stored is encrypted with your password, and it works with the official apps.
           </p>
           <div class="actions">
-            <a class="button primary" href="#start">Get started</a>
+            <a class="button primary" href="../">Open Session Web</a>
             <a class="button" href="https://codeberg.org/portbuster/session-web">Source code on Codeberg</a>
           </div>
           <p class="note">Free software (GPL-3.0). An independent project, not made by or affiliated with the developers of Session.</p>
@@ -91,8 +92,9 @@
               who you talk to.
             </li>
             <li>
-              <strong>The local relay is only a pipe.</strong> Browsers cannot connect to Session's service nodes directly, so a tiny relay on your own computer
-              passes the encrypted bytes on. It makes no requests of its own and cannot read anything.
+              <strong>Relays are only pipes.</strong> Browsers cannot open connections to Session's service nodes, so a relay passes them on: a public one, one
+              on your own computer, or one you choose. TLS is done in the browser, and inside it Session's onion encryption, so a relay only sees which nodes
+              you connect to and encrypted bytes.
             </li>
             <li>
               <strong>Encrypted at rest.</strong> All data in the browser is encrypted with a key from your app password (Argon2id, XChaCha20-Poly1305). Record
@@ -160,15 +162,26 @@
       <section id="start">
         <h2>Get started</h2>
         <p class="section-lead">
-          Session Web runs on your own computer. There is no hosted version to trust: the app and its relay are served from your machine, and only encrypted,
-          onion-routed requests leave it. You need <a href="https://nodejs.org">Node.js</a> 22 or newer.
+          <a href="../">Open Session Web</a>, create an account or sign in with your recovery password, and set an app password. Nothing to install: the
+          page is static, served by Codeberg Pages, and everything happens in your browser.
         </p>
+        <h3>Relays</h3>
+        <p>
+          By default the browser connects through public <a href="https://github.com/MercuryWorkshop/wisp-protocol">Wisp</a> relays: Wasmer's, and
+          AnuraOS's if that is down. A relay sees your IP address and which service nodes you connect to, but nothing of what you send. You can use any other
+          relay, or one on your own computer, in Settings → Network (or with “Change” on the first screen, before your account first connects).
+        </p>
+        <h3>Run it yourself</h3>
+        <p>With <a href="https://nodejs.org">Node.js</a> 22 or newer, this serves the app and a relay from your own computer:</p>
         <pre><code>git clone https://codeberg.org/portbuster/session-web.git
 cd session-web
 npm install
 npm run build
 npm start</code></pre>
-        <p>Then open <code>http://127.0.0.1:8787</code>, create an account or sign in with your recovery password, and set an app password.</p>
+        <p>
+          Then open <code>http://127.0.0.1:8787</code>. The relay also works for the Codeberg-hosted page: choose “Relay on this computer” in Settings →
+          Network.
+        </p>
         <p class="note">
           New recovery passwords are made from 128 bits of your browser's secure random generator, with the same 1626-word list and checksum as the official
           apps, so they work there too.

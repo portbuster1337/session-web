@@ -5,7 +5,7 @@ import { spawn, ChildProcess } from 'node:child_process';
 import { sodiumReady } from '../../src/core/sodium';
 import { fromBase64, randomBytes, utf8, fromUtf8 } from '../../src/core/bytes';
 import { identityFromSeed } from '../../src/core/keys';
-import { RelayTransport } from '../../src/core/net/relayTransport';
+import { DEFAULT_RELAYS, WispTransport } from '../../src/core/net/wispTransport';
 import { Network } from '../../src/core/net/network';
 import { NS, TTL, checkSwarmDeletion, deleteBeforeRequest, retrieveRequest, storeRequest } from '../../src/core/net/swarmApi';
 import { decode1o1, encodeFor1o1 } from '../../src/core/protocol';
@@ -26,7 +26,7 @@ before(async () => {
     });
     relay.on('exit', c => reject(new Error(`relay exited ${c}`)));
   });
-  net = new Network(new RelayTransport(`http://127.0.0.1:${PORT}`), (l, m) => {
+  net = new Network(new WispTransport([`ws://127.0.0.1:${PORT}/wisp/`]), (l, m) => {
     if (l !== 'debug') console.log(`[net:${l}] ${m}`);
   });
 });
@@ -123,4 +123,22 @@ test('attachment upload/download through the file server (deterministic encrypti
   const down = await downloadFromFileServer(net, up.url);
   assert.equal(down.length, encrypted.length);
   assert.equal(fromUtf8(attachmentDecrypt(down, key)), fromUtf8(data));
+});
+
+test('the default public relays (Wasmer, then AnuraOS) reach the network, and the second takes over when the first fails', async () => {
+  for (const relays of [[DEFAULT_RELAYS[0]], [DEFAULT_RELAYS[1]], ['wss://relay.invalid/', ...DEFAULT_RELAYS.slice(1)]]) {
+    const t = new WispTransport(relays);
+    const n = new Network(t);
+    try {
+      await n.ensurePool();
+      assert.ok(n.poolSize > 100, `pool size ${n.poolSize}`);
+      const id = identityFromSeed(randomBytes(32));
+      const { results } = await n.swarmBatch(id.sessionId, () => [retrieveRequest(id, NS.Default, '', n.now())]);
+      assert.equal(results[0].code, 200);
+      assert.equal(t.status.relay, relays[relays.length - 1], 'the relay that answered');
+      console.log(`relay ${t.status.relay}: ${n.stats.onionRequests} onion requests`);
+    } finally {
+      t.close();
+    }
+  }
 });

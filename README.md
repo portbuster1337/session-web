@@ -1,6 +1,6 @@
 # Session Web
 
-<https://portbuster.codeberg.page/session-web/>
+**Open it: <https://portbuster.codeberg.page/session-web/>** (about: <https://portbuster.codeberg.page/session-web/about/>)
 
 A privacy-focused web client for the [Session](https://getsession.org) messenger. It speaks the
 Session protocol itself, entirely in the browser, and works with the official apps: 1:1 chats and
@@ -16,17 +16,23 @@ checked byte for byte against libsession.
 
 - **Everything happens in the browser.** Keys are derived, messages built, encrypted, signed and
   onion-routed, attachments encrypted and checked, and every reply verified in the client.
-- **The local relay is only a pipe.** Browsers cannot open connections to Session service nodes or
-  seed nodes (self-signed TLS, no CORS), so `server/relay.mjs` passes bytes built by the client on
-  to the node the client picked. It never makes requests of its own and does not parse or change
-  what it forwards. It has no logs and no state. It can see:
-  - onion-encrypted blobs, and the guard node they go to (`/api/onion`);
-  - the anonymous `info` check of a candidate guard node (`/api/probe`, the only direct request);
-  - the request for the public service node list to a seed node (`/api/seed`), over TLS with the
-    seed certificates pinned like Session Desktop does.
+- **A static page.** The app is plain files (Codeberg Pages hosts them); there is no server of
+  its own that could see anything.
+- **Relays are only pipes.** Browsers cannot open TCP connections, and Session's service nodes and
+  seed nodes use self-signed TLS without CORS, so the browser uses a
+  [Wisp](https://github.com/MercuryWorkshop/wisp-protocol) relay: it asks it for a TCP stream to a
+  node and passes bytes. TLS 1.3 runs in the browser (`src/core/net/tls.ts`), and inside it
+  Session's onion encryption, so a relay sees only your IP address, which nodes you connect to and
+  when, and encrypted bytes. Seed node certificates are pinned like Session Desktop does (and the
+  seed must prove it has the key); service nodes are authenticated by the onion encryption to their
+  keys from the node list, like in the official apps.
 
-  It only connects to public IP addresses and the three seed nodes. A custom request header, an
-  Origin check and DNS-rebinding protection keep other websites from using it.
+  Which relay (Settings → Network, or "Change" on the first screen before a new account connects):
+  - by default the public relays of [Wasmer](https://wasmer.io/wasmer/wisp-server)
+    (`wss://wisp-server.wasmer.app/`), and of [AnuraOS](https://anura.pro) (`wss://anura.pro/`)
+    when Wasmer's is down;
+  - the relay on your own computer (`npm start`, below), also from the Codeberg-hosted page;
+  - any other Wisp relays, tried in order.
 - **Onion routing everywhere.** All other traffic goes through 3-hop onion paths, like the official
   apps: swarm storage, the file server, ONS lookups and network time. After the first start, the
   service node list is refreshed from 3 random service nodes that must agree (seed nodes are only
@@ -62,7 +68,7 @@ checked byte for byte against libsession.
   encrypted with the account, so before unlocking the screens follow the system's light or dark
   mode.
 
-## Running
+## Running it yourself
 
 ```sh
 npm install
@@ -70,9 +76,13 @@ npm run build
 npm start            # http://127.0.0.1:8787  (PORT=... / --port ... to change)
 ```
 
-`npm run dev` starts the Vite dev server; it needs a running relay for the network part.
-When deploying behind a reverse proxy, set `ALLOWED_HOSTS` (comma-separated Host values) and
-`TRUST_PROXY=1`.
+`server/relay.mjs` (no dependencies) serves the app and a Wisp relay at `ws://127.0.0.1:8787/wisp/`,
+which the app served from there uses by default. The relay only opens streams to public IPv4
+addresses on ports 1024-65535 and to the seed nodes, and only for pages served on this computer and
+the Codeberg-hosted Session Web (`ALLOWED_ORIGINS` adds others). It keeps no logs.
+
+`npm run dev` starts the Vite dev server (it passes `/wisp/` on to a running relay). When deploying
+behind a reverse proxy, set `ALLOWED_HOSTS` (comma-separated Host values) and `TRUST_PROXY=1`.
 
 ## Recovery password
 
@@ -90,19 +100,21 @@ apps, so it works in them and vice versa.
 | `src/core/configMessage.ts`, `userConfigs.ts` | the synced user configs: merge/push like libsession `ConfigBase` |
 | `src/core/attachments.ts` | attachment and profile picture encryption |
 | `src/core/net/` | onion requests, service node pool, paths, swarms, file server |
+| `src/core/net/tls.ts`, `wisp.ts`, `wispTransport.ts` | TLS 1.3 in the browser, Wisp, the relays |
 | `src/core/vault.ts` | the encrypted local storage: accounts, passwords, duress passwords |
 | `src/client/accounts.ts` | several accounts in one browser, duress passwords, decoy accounts |
 | `src/client/` | the client: messages, requests, groups, sync, media |
 | `src/ui/` | the Preact UI |
-| `server/relay.mjs` | the zero-dependency local relay and static file server |
+| `server/relay.mjs` | the zero-dependency Wisp relay and static file server |
+| `site/` | the about page, and the Codeberg Pages headers (`_headers`) |
 
 ## Tests
 
 ```sh
 npm run typecheck
-npm test                 # unit tests (incl. two devices syncing over a simulated swarm, relay rules)
+npm test                 # unit tests (incl. TLS, two devices syncing over a simulated swarm, relay rules)
 npm run test:interop     # against the official libsession-util (needs the oracle, see below)
-npm run test:network     # live Session network: clients, groups, restore with the recovery password
+npm run test:network     # live Session network (through the relay, and the public relays): clients, groups, restore
 npm run build && CHROME_PATH=/path/to/chrome npm run e2e   # browser end-to-end on the live network
 ```
 
@@ -116,12 +128,17 @@ groups, locking (and checks that IndexedDB only holds ciphertext), signing in on
 (profile, contacts, groups and history come back), themes, several accounts in one browser, and both
 kinds of duress password (including that deleted chats do not come back when signing in again).
 
-## Project page
+## Codeberg Pages
 
-The page at <https://portbuster.codeberg.page/session-web/> is the plain HTML in `site/` (no
-scripts, no third-party resources, a strict Content Security Policy in `site/_headers`). It is
-served by [Codeberg Pages](https://docs.codeberg.org/codeberg-pages/) from the `pages` branch;
-`npm run site:publish` puts the committed `site/` there and tells Codeberg Pages to deploy it.
+<https://portbuster.codeberg.page/session-web/> is served by
+[Codeberg Pages](https://docs.codeberg.org/codeberg-pages/) from the `pages` branch, which holds
+only the app built from a commit of `main` (`dist/`) plus `site/`: the about page, `404.html` and
+`_headers` (the same Content Security Policy as `server/relay.mjs`). `npm run site:publish` builds
+the current commit, puts the result on `pages` and tells Codeberg Pages to deploy it; building the
+same commit gives the same files.
+
+The page's origin, `https://portbuster.codeberg.page`, is shared with other Codeberg Pages sites
+of the same user, so the browser keeps its encrypted data in that origin's storage.
 
 ## License
 

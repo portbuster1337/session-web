@@ -367,7 +367,9 @@ test(
         await bob.getByRole('menuitem', { name: 'Forward' }).click();
         await bob.locator('.picker-row', { hasText: 'Alice Web' }).locator('input').check();
         await bob.getByRole('button', { name: 'Forward (1)' }).click();
-        await bob.getByText('Forwarded to 1 conversation').waitFor({ timeout: NET });
+        // done when the dialog closes (a toast from the previous forward may still be showing)
+        await bob.locator('.picker-row').first().waitFor({ state: 'detached', timeout: NET });
+        await bob.getByText('Forwarded to 1 conversation').first().waitFor();
       };
       await forward(message(bob, 'a photo'));
       await forward(bob.locator('.msg-row.in', { has: bob.locator('video') }).first());
@@ -590,6 +592,25 @@ test(
       assert.equal(await shownAccountId(carol), daveId, 'the second password opens the second account');
       await carol.getByRole('button', { name: 'Settings' }).first().click();
       assert.equal(await carol.getByTestId('display-name').inputValue(), 'Dave Web');
+      await carol.keyboard.press('Escape');
+    });
+
+    await step('public relays: switching from the relay on this computer to Wasmer (AnuraOS as the fallback); still online', async () => {
+      await carol.getByRole('button', { name: 'Settings' }).first().click();
+      await carol.locator('.settings-nav button', { hasText: 'Network' }).click();
+      await carol.getByTestId('relay-status').getByText(`ws://127.0.0.1:${PORT}/wisp/`).waitFor({ timeout: NET });
+      await carol.getByTestId('relay-public').check();
+      await carol.getByTestId('test-relays').click();
+      await carol.getByTestId('relay-test-results').getByText(/wisp-server\.wasmer\.app.*works/).waitFor({ timeout: NET });
+      await carol.getByTestId('relay-test-results').getByText(/anura\.pro.*works/).waitFor({ timeout: NET });
+      await carol.keyboard.press('Escape');
+      await carol.getByRole('button', { name: 'Settings' }).first().click();
+      await carol.getByRole('button', { name: 'Note to Self' }).click();
+      await sendText(carol, 'sent through a public relay');
+      await carol.getByRole('button', { name: 'Settings' }).first().click();
+      await carol.locator('.settings-nav button', { hasText: 'Network' }).click();
+      await carol.getByTestId('relay-status').getByText('wss://wisp-server.wasmer.app/').waitFor({ timeout: NET });
+      await carol.getByTestId('relay-auto').check();
       await carol.keyboard.press('Escape');
     });
 

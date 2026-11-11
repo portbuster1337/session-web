@@ -19,6 +19,7 @@ export default defineConfig({
   server: {
     host: '127.0.0.1',
     port: 5173,
-    proxy: { '/api': 'http://127.0.0.1:8787' },
+    // the relay of `npm start` (it accepts pages served on this computer)
+    proxy: { '/wisp/': { target: 'ws://127.0.0.1:8787', ws: true, changeOrigin: true } },
   },
 });

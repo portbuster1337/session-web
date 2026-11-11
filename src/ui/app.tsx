@@ -11,6 +11,7 @@ import { t } from './strings';
 import { formatTime, isGroup } from './util';
 import { ArrowLeft, EyeOff, MessageSquarePlus, MessageSquareWarning, Pin, Plus, Timer, Users } from './icons';
 import { applyTheme, onSystemThemeChange, themeForSystem } from './theme';
+import { relaysFor, transport } from './relays';
 
 type DialogState = null | 'new' | 'group' | 'settings' | 'name';
 type MenuState = { x: number; y: number; items: Array<MenuItem> } | null;
@@ -21,6 +22,13 @@ export function App(props: { client: SessionClient; onLock: () => void; onAddAcc
   const { theme, primaryColor, followSystemTheme } = client.settings;
 
   useLayoutEffect(() => applyTheme(theme, primaryColor), [theme, primaryColor]);
+
+  const { relayMode, customRelays } = client.settings;
+  useEffect(() => {
+    const before = transport.relayList.join('\n');
+    transport.setRelays(relaysFor({ relayMode, customRelays }));
+    if (transport.relayList.join('\n') !== before) client.pollNow();
+  }, [relayMode, customRelays.join('\n')]);
 
   // "Auto Dark Mode": the dark or light variant of the theme, following the system (session-desktop)
   useEffect(() => {

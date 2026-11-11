@@ -5,8 +5,8 @@ import { Vault, WrongPasswordError } from '../core/vault';
 import { IdbBackend } from '../client/idb';
 import { SessionClient } from '../client/client';
 import { openAccount } from '../client/accounts';
-import { RelayTransport } from '../core/net/relayTransport';
-import { Spinner, passwordStrength, Confirm } from './components';
+import { Modal, Spinner, passwordStrength, Confirm } from './components';
+import { RelaySettings, choosePendingRelays, pendingRelayChoice, relaySummary, transport, type RelayChoice } from './relays';
 import { copyText } from './util';
 import { clientHooks } from './platform';
 
@@ -93,14 +93,9 @@ export function Welcome(props: Props & { adding?: boolean; onCancel?: () => void
           // every account in this browser is opened by its own password
           const vault = (await Vault.exists(backend)) ? await Vault.addAccount(backend, password) : await Vault.create(backend, password);
           const seed = seedFromMnemonic(mnemonic);
-          const client = await SessionClient.createAccount(
-            vault,
-            new RelayTransport(''),
-            seed,
-            { displayName: restoring ? undefined : name.trim(), restoring },
-            clientHooks()
-          );
+          const client = await SessionClient.createAccount(vault, transport, seed, { displayName: restoring ? undefined : name.trim(), restoring }, clientHooks());
           seed.fill(0);
+          if (pendingRelayChoice) client.updateSettings(pendingRelayChoice);
           props.onReady(client);
         }}
       />
@@ -148,6 +143,16 @@ export function Welcome(props: Props & { adding?: boolean; onCancel?: () => void
           <li>Every request travels through 3 onion hops: no one sees both who you are and who you talk to.</li>
           <li>Everything stored on this device is encrypted with your app password.</li>
         </ul>
+        <ConnectionChoice />
+        <p class="muted small connection-choice">
+          <a href="https://portbuster.codeberg.page/session-web/about/" target="_blank" rel="noopener noreferrer">
+            About Session Web
+          </a>{' '}
+          · free software,{' '}
+          <a href="https://codeberg.org/portbuster/session-web" target="_blank" rel="noopener noreferrer">
+            source code
+          </a>
+        </p>
         <div class="stack">
           <button
             class="btn primary big"
@@ -164,6 +169,40 @@ export function Welcome(props: Props & { adding?: boolean; onCancel?: () => void
         </div>
       </div>
     </div>
+  );
+}
+
+/** Which relay a new account connects through, chosen before it first connects. */
+function ConnectionChoice() {
+  const [choice, setChoice] = useState<RelayChoice>(() => pendingRelayChoice ?? { relayMode: 'auto', customRelays: [] });
+  const [open, setOpen] = useState(false);
+  return (
+    <p class="muted small connection-choice">
+      Connects through: {relaySummary(choice)}.{' '}
+      <button type="button" class="link-btn inline" onClick={() => setOpen(true)} data-testid="choose-relay">
+        Change
+      </button>
+      {open && (
+        <Modal title="Connection" onClose={() => setOpen(false)}>
+          <p class="muted small">
+            Browsers cannot connect to Session's service nodes directly, so a relay passes the encrypted connections on. It sees your IP address and which
+            nodes you connect to, but cannot read anything: the connections are encrypted in this browser, and inside them Session's onion encryption.
+          </p>
+          <RelaySettings
+            value={choice}
+            onChange={c => {
+              setChoice(c);
+              choosePendingRelays(c);
+            }}
+          />
+          <div class="row-end">
+            <button class="btn primary" onClick={() => setOpen(false)}>
+              Done
+            </button>
+          </div>
+        </Modal>
+      )}
+    </p>
   );
 }
 
@@ -365,7 +404,7 @@ export function Unlock(props: Props & { onReset: () => void; onAddAccount: () =>
               const vault = await Vault.unlock(new IdbBackend(), pw);
               setPw('');
               // the account this password belongs to
-              const client = await openAccount(vault, new RelayTransport(''), clientHooks());
+              const client = await openAccount(vault, transport, clientHooks());
               props.onReady(client);
             } catch (err) {
               setError(err instanceof WrongPasswordError ? 'Incorrect password' : (err as Error).message);

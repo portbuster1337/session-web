@@ -9,6 +9,7 @@ import { Welcome, Unlock } from './onboarding';
 import { App, lockAndReload } from './app';
 import { Spinner } from './components';
 import { applySystemTheme, onSystemThemeChange } from './theme';
+import { relaysFor, transport } from './relays';
 
 type Stage =
   | { kind: 'boot' }
@@ -46,6 +47,9 @@ function Root() {
   useEffect(() => (stage.kind === 'app' ? undefined : onSystemThemeChange(applySystemTheme)), [stage.kind]);
 
   const ready = (client: SessionClient) => {
+    // the account's own choice of relay, before it connects
+    transport.setRelays(relaysFor(client.settings));
+    transport.onStatus = () => client.emit();
     client.start();
     setStage({ kind: 'app', client });
     const lock = () => lockAndReload(client);

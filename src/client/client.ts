@@ -183,8 +183,11 @@ export class SessionClient {
   private pollNodeIdx = 0;
   private consecutiveFailures = 0;
   private downloads = new Map<string, Promise<void>>();
+  private avatarRetries = new Map<string, number>();
   private lastTypingSent = new Map<string, number>();
   private pollingNow: Promise<void> | null = null;
+  /** reactions to messages that have not arrived yet (in memory only, briefly) */
+  private pendingReactions: Array<{ convoId: string; reactor: string; r: SessionProtos.DataMessage.IReaction; at: number }> = [];
 
   private constructor(
     readonly vault: Vault,
@@ -552,6 +555,16 @@ export class SessionClient {
     list.splice(i, 0, m);
     this.messages.set(m.convoId, list);
     this.touchMessages(m.convoId);
+    if (this.pendingReactions.length) {
+      const now = Date.now();
+      const waiting = this.pendingReactions;
+      this.pendingReactions = [];
+      for (const p of waiting) {
+        if (now - p.at > 10 * 60_000) continue;
+        if (p.convoId === m.convoId && p.r.author === m.author && num(p.r.id) === m.sentAt) this.applyReaction(p.convoId, p.reactor, p.r);
+        else this.pendingReactions.push(p);
+      }
+    }
   }
 
   // ===================================================================== settings & profile
@@ -706,9 +719,19 @@ export class SessionClient {
         await this.vault.putBytes(isMe ? 'avatar:me' : `avatar:${convoId}`, data);
         av.localId = isMe ? 'avatar:me' : `avatar:${convoId}`;
         av.state = 'ready';
+        this.avatarRetries.delete(convoId);
       } catch (e) {
         this.log('warn', `avatar download failed: ${(e as Error).message}`);
         av.state = 'failed';
+        // like session-desktop's AvatarDownloadJob: try again later (a path or the file server may be down)
+        const n = (this.avatarRetries.get(convoId) ?? 0) + 1;
+        this.avatarRetries.set(convoId, n);
+        if (n <= 6 && !this.stopped) {
+          setTimeout(() => {
+            const cur = isMe ? this.account.avatar : this.convos.get(convoId)?.avatar;
+            if (!this.stopped && cur?.url === av.url && cur.state === 'failed') void this.downloadAvatar(convoId);
+          }, Math.min(300_000, 10_000 * 2 ** (n - 1)));
+        }
       }
       if (isMe) this.markDirty('account');
       else this.markDirty('convos');
@@ -1535,8 +1558,14 @@ export class SessionClient {
   openConvo: string | null = null;
 
   private applyReaction(convoId: string, reactor: string, r: SessionProtos.DataMessage.IReaction) {
+    if (!r.emoji) return;
     const target = this.findMessage(convoId, r.author ?? '', num(r.id));
-    if (!target || !r.emoji) return;
+    if (!target) {
+      // when signing in, a reaction can come (from another node of the swarm) before its message
+      this.pendingReactions.push({ convoId, reactor, r, at: Date.now() });
+      if (this.pendingReactions.length > 200) this.pendingReactions.shift();
+      return;
+    }
     const reactions = target.reactions ?? {};
     const list = new Set(reactions[r.emoji] ?? []);
     if (r.action === SessionProtos.DataMessage.Reaction.Action.REMOVE) list.delete(reactor);

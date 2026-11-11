@@ -124,6 +124,11 @@ pre code {
   color: var(--text);
 }
 
+.top nav a.nav-open {
+  color: var(--accent-text);
+  font-weight: 700;
+}
+
 main {
   max-width: 1160px;
   margin: 0 auto;

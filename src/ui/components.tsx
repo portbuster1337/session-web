@@ -57,7 +57,8 @@ export function Modal(props: { title?: string; onClose: () => void; children: Co
   const ref = useRef<HTMLDivElement>(null);
   const close = useRef(props.onClose);
   close.current = props.onClose;
-  useEffect(() => {
+  // (layout effect: Escape works as soon as the dialog is shown)
+  useLayoutEffect(() => {
     const id = ++modalSeq;
     modalStack.push(id);
     const onKey = (e: KeyboardEvent) => {
