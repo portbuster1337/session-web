@@ -360,6 +360,38 @@ test(
       await message(alice, 'Hello Bob, from the browser').locator('.reaction', { hasText: '👍' }).waitFor({ timeout: NET });
     });
 
+    await step('Markdown: formatting shows on the other side; HTML, Markdown links and images stay text', async () => {
+      const text = [
+        '**Bold** and *italic*, ~~gone~~ `code`, but 2*3*4 and snake_case_name as typed',
+        '> a quote',
+        '- one',
+        '- two',
+        '<img src=x onerror="window.__xss=1"> [x](javascript:window.__xss=2) ![p](https://tracker.example/p.png)',
+      ].join('\n');
+      await alice.getByTestId('composer').fill(text);
+      await alice.getByTestId('composer').press('Enter');
+      const atBob = bob.locator('[data-testid=message]', { hasText: 'a quote' });
+      await atBob.waitFor({ timeout: NET });
+      assert.equal(await atBob.locator('strong').innerText(), 'Bold');
+      assert.equal(await atBob.locator('em').innerText(), 'italic');
+      assert.equal(await atBob.locator('del').innerText(), 'gone');
+      assert.equal(await atBob.locator('code').innerText(), 'code');
+      assert.equal(await atBob.locator('blockquote').innerText(), 'a quote');
+      assert.equal(await atBob.locator('li').count(), 2);
+      assert.match(await atBob.innerText(), /2\*3\*4 and snake_case_name as typed/);
+      assert.match(await atBob.innerText(), /<img src=x onerror="window\.__xss=1"> \[x\]\(javascript:window\.__xss=2\)/);
+      assert.equal(await atBob.locator('img, script, iframe').count(), 0, 'no HTML elements from the text');
+      assert.equal(await bob.evaluate(() => (window as unknown as { __xss?: number }).__xss), undefined);
+      // the one link is an address as written, and opens only after confirming
+      const links = atBob.locator('a');
+      assert.deepEqual(await links.evaluateAll(as => as.map(a => a.getAttribute('href'))), ['https://tracker.example/p.png']);
+      await links.first().click();
+      const dlg = bob.getByRole('dialog', { name: 'Open URL' });
+      await dlg.getByText(/tracker\.example\/p\.png/).waitFor();
+      await bob.keyboard.press('Escape');
+      await dlg.waitFor({ state: 'detached' });
+    });
+
     await step('bob forwards the photo and the video back to alice (re-encrypted + re-uploaded)', async () => {
       const forward = async (row: Locator) => {
         await row.hover();

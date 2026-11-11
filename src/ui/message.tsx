@@ -41,56 +41,14 @@ import {
   X,
 } from './icons';
 import { useAttachmentUrl, useNow } from './hooks';
-import { copyText, downloadBlob, extensionFor, formatBytes, formatClock, formatDuration, formatRemaining, isGroup, linkify, snippetFor } from './util';
+import { copyText, downloadBlob, extensionFor, formatBytes, formatClock, formatDuration, formatRemaining, isGroup, snippetFor } from './util';
+import { MessageText } from './markdown';
 
 // session-desktop DEFAULT_RECENT_REACTS
 const RECENT_REACTIONS = ['😂', '🥰', '😢', '😡', '😮', '😈'];
 const MORE_REACTIONS = ['👍', '👎', '❤️', '🔥', '🎉', '🙏', '👏', '😍', '🤔', '😎', '💯', '✅', '👀', '🙌', '😅', '🤣', '😭', '😬', '🤝', '💪'];
 
 export type LightboxItem = { message: Message; attachment: Attachment };
-
-function TextBody(props: { text: string }) {
-  const [url, setUrl] = useState<string | null>(null);
-  return (
-    <>
-      <div class="body-text">
-        {linkify(props.text).map((p, i) =>
-          p.url ? (
-            <a
-              key={i}
-              href={p.url}
-              rel="noopener noreferrer nofollow"
-              onClick={e => {
-                e.preventDefault();
-                setUrl(p.url!);
-              }}
-            >
-              {p.text}
-            </a>
-          ) : (
-            <span key={i}>{p.text}</span>
-          )
-        )}
-      </div>
-      {url && (
-        <Confirm
-          title="Open URL"
-          text={
-            <>
-              {t('urlOpenDescription', { url })}
-              <br />
-              <br />
-              <small>Websites are not reached through the Session network: the site will see your IP address.</small>
-            </>
-          }
-          confirm="Open"
-          onClose={() => setUrl(null)}
-          onConfirm={() => window.open(url, '_blank', 'noopener,noreferrer')}
-        />
-      )}
-    </>
-  );
-}
 
 async function saveAttachment(client: SessionClient, msg: Message, a: Attachment) {
   const data = await client.getAttachmentBytes(a.id);
@@ -490,7 +448,7 @@ export function MessageItem(props: {
               )}
             </div>
           )}
-          {m.body && <TextBody text={m.body} />}
+          {m.body && <MessageText text={m.body} formatting={client.settings.formatting} />}
           <div class="meta">
             {m.expiresAt && (
               <span class="with-icon" title="Disappears in">

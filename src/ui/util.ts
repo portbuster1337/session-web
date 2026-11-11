@@ -1,4 +1,5 @@
 import { isGroupId } from '../core/groups';
+import { markdownToPlain } from '../core/markdown';
 import { toHex, utf8 } from '../core/bytes';
 import { sodium } from '../core/sodium';
 
@@ -88,30 +89,14 @@ export function formatRemaining(ms: number): string {
   return `${Math.ceil(s / 604800)}w`;
 }
 
-export type TextPart = { text: string; url?: string };
-
 /** Splits text into plain parts and http(s) links (links are never fetched automatically). */
-export function linkify(text: string): Array<TextPart> {
-  const out: Array<TextPart> = [];
-  const re = /\bhttps?:\/\/[^\s<>"']+[^\s<>"'.,;:!?)\]}]/gi;
-  let last = 0;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(text))) {
-    if (m.index > last) out.push({ text: text.slice(last, m.index) });
-    out.push({ text: m[0], url: m[0] });
-    last = m.index + m[0].length;
-  }
-  if (last < text.length) out.push({ text: text.slice(last) });
-  return out;
-}
-
 export function isGroup(id: string) {
   return isGroupId(id);
 }
 
 export function snippetFor(m: { kind: string; body?: string; attachments: Array<{ contentType: string; flags?: number }>; deleted?: boolean; deletedLocally?: boolean }): string {
   if (m.deleted) return m.deletedLocally ? 'This message was deleted on this device' : 'This message was deleted';
-  if (m.body) return m.body;
+  if (m.body) return markdownToPlain(m.body);
   const a = m.attachments[0];
   if (a) {
     if (a.flags === 1) return 'Voice message';

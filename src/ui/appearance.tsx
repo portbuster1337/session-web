@@ -77,6 +77,15 @@ export function AppearanceTab(props: { client: SessionClient }) {
           </div>
         </div>
       </section>
+      <section class="settings-section" data-testid="text-formatting">
+        <h3>Text formatting</h3>
+        <Toggle
+          label="Show formatting in messages"
+          hint="**bold**, *italic*, ~~strikethrough~~, `code`, ```code blocks```, > quotes and - lists. Messages are sent as typed: the official apps show the characters as they are."
+          checked={s.formatting}
+          onChange={v => set({ formatting: v })}
+        />
+      </section>
       <section class="settings-section" data-testid="auto-dark-mode">
         <h3>{tStripped('darkMode')}</h3>
         <Toggle label={tStripped('appearanceAutoDarkMode')} hint={tStripped('followSystemSettings')} checked={s.followSystemTheme} onChange={v => set({ followSystemTheme: v })} />

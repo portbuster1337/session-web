@@ -6,6 +6,7 @@ import { isSessionId } from '../core/keys';
 import { addDecoy, addWipePassword, listDuress, openDecoy, removeDuress, type DecoyEntry, type DuressEntry } from '../client/accounts';
 import { Avatar, Modal, Spinner, confirmDialog, passwordStrength, toast } from './components';
 import { formatTime, shortId } from './util';
+import { MessageText } from './markdown';
 import { MessagesSquare, Plus, ShieldAlert, Trash2, VenetianMask, X } from './icons';
 
 const pad = (n: number) => String(n).padStart(2, '0');
@@ -321,7 +322,7 @@ export function DecoyChatsDialog(props: { client: SessionClient; entry: DecoyEnt
                   {msgs.map(m => (
                     <div class={`msg-row ${m.outgoing ? 'out' : 'in'}`} key={m.id}>
                       <div class="bubble">
-                        <div class="body-text">{m.body}</div>
+                        <MessageText text={m.body ?? ''} formatting={decoy.settings.formatting} />
                         <div class="decoy-time">{formatTime(m.sentAt)}</div>
                       </div>
                       <button
@@ -370,12 +371,13 @@ export function DecoyChatsDialog(props: { client: SessionClient; entry: DecoyEnt
                     value={when}
                     onInput={e => setWhen((e.target as HTMLInputElement).value)}
                   />
-                  <input
+                  <textarea
                     class="input grow"
+                    rows={2}
                     maxLength={2000}
-                    placeholder="Message"
+                    placeholder="Message (formatting like **bold** works)"
                     value={text}
-                    onInput={e => setText((e.target as HTMLInputElement).value)}
+                    onInput={e => setText((e.target as HTMLTextAreaElement).value)}
                     data-testid="decoy-message-input"
                   />
                   <button class="btn primary" disabled={!text.trim()} data-testid="decoy-add-message">

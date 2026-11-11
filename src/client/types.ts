@@ -120,6 +120,8 @@ export type Settings = {
   relayMode: RelayMode;
   /** wss:// relays, tried in order ('custom') */
   customRelays: Array<string>;
+  /** show Markdown formatting in messages (core/markdown.ts) */
+  formatting: boolean;
   /** Appearance (session-desktop: theme, primary color, "Auto Dark Mode") */
   theme: ThemeId;
   primaryColor: PrimaryColor;
@@ -137,6 +139,7 @@ export type Settings = {
 export const DEFAULT_SETTINGS: Settings = {
   relayMode: 'auto',
   customRelays: [],
+  formatting: true,
   theme: 'classic-dark',
   primaryColor: 'green',
   followSystemTheme: false,

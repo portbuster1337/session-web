@@ -45,6 +45,7 @@ import {
 } from '../core/userConfigs';
 import { Identity, identityFromSeed, isSessionId } from '../core/keys';
 import { mnEncode } from '../core/mnemonic';
+import { markdownToPlain } from '../core/markdown';
 import { SessionProtos, num } from '../core/proto';
 import { decode1o1, encodeFor1o1, hasUnknownContentType, isNewerFormat, type Decoded1o1 } from '../core/protocol';
 import { sodium } from '../core/sodium';
@@ -1549,7 +1550,7 @@ export class SessionClient {
     if (level === 'none') return this.hooks.notify({ title: 'Session', body: 'New Message', convoId: c.id });
     if (level === 'name') return this.hooks.notify({ title: 'New Message', body: `From: ${name}`, convoId: c.id });
     const a = msg.attachments[0];
-    let text = msg.body || (a ? (a.flags === 1 ? 'Voice message' : a.contentType.startsWith('image/') ? 'Image' : a.contentType.startsWith('video/') ? 'Video' : a.contentType.startsWith('audio/') ? 'Audio' : 'Attachment') : '');
+    let text = (msg.body && markdownToPlain(msg.body)) || (a ? (a.flags === 1 ? 'Voice message' : a.contentType.startsWith('image/') ? 'Image' : a.contentType.startsWith('video/') ? 'Video' : a.contentType.startsWith('audio/') ? 'Audio' : 'Attachment') : '');
     if (isGroupId(c.id)) text = `${this.authorName(msg.author)}: ${text}`;
     this.hooks.notify({ title: name, body: text, convoId: c.id });
   }

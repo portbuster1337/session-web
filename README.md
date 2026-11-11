@@ -63,6 +63,13 @@ checked byte for byte against libsession.
     chats you make up in the real account: contacts with a name and messages from both sides. They
     are stored exactly like real chats and never sent. The decoy knows nothing about the real
     account, and it takes on the real account's appearance.
+- **Text formatting** (Markdown, `src/core/markdown.ts`): `**bold**`, `*italic*`, `~~strikethrough~~`,
+  `` `code` ``, code blocks (like Session Desktop), `> quotes` and lists. Messages are parsed into a
+  tree and shown as elements, never as HTML. Only web addresses written out in full are links (not
+  "sneaky" ones, and they open only after confirming); `[text](url)` and `![](url)` stay text, so no
+  link hides where it goes and nothing is loaded. Formatting starts and ends at word boundaries, so
+  `2*3*4` or `snake_case` stay as typed. Messages are sent as typed (the official apps show the
+  characters). It can be turned off in Settings → Appearance.
 - **Themes** (Settings → Appearance): the four themes of Session Desktop (Classic Dark and Light,
   Ocean Dark and Light), its seven primary colors and "Auto Dark Mode". The choice is stored
   encrypted with the account, so before unlocking the screens follow the system's light or dark
