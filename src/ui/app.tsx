@@ -166,10 +166,12 @@ export function App(props: { client: SessionClient }) {
   const [width, setWidth] = useState(client.settings.sidebarWidth || DEFAULT_SIDEBAR);
   const saveWidth = (w: number) => {
     setWidth(w);
-    if (w === client.settings.sidebarWidth) return;
-    client.updateSettings({ sidebarWidth: w });
-    // the decoy accounts look like this one
-    void syncDecoySettings(client, { sidebarWidth: w }).catch(() => undefined);
+    // the same for every open account (no jump when switching), and their decoys look the same
+    for (const c of session.clients.values()) {
+      if (c.settings.sidebarWidth === w) continue;
+      c.updateSettings({ sidebarWidth: w });
+      void syncDecoySettings(c, { sidebarWidth: w }).catch(() => undefined);
+    }
   };
 
   return (

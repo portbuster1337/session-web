@@ -714,6 +714,20 @@ test(
       await lock(carol);
       await unlock(carol, PASSWORD2);
       assert.ok(Math.abs((await sidebar.boundingBox())!.width - kept) <= 2, 'kept (encrypted with the account settings)');
+      // the width is the same in every open account (no jump when switching): Carol, locked since
+      // only Dave's password was entered, got it too while both were open
+      await carol.getByTestId(`rail-account-${c.id}`).click();
+      await carol.getByTestId('rail-unlock-password').fill(PASSWORD);
+      await carol.getByTestId('unlock-popover').getByRole('button', { name: 'Unlock' }).click();
+      await carol.getByTestId('unlock-popover').waitFor({ state: 'detached', timeout: 60_000 });
+      assert.equal(await activeAccount(carol), c.id);
+      assert.ok(Math.abs((await sidebar.boundingBox())!.width - kept) <= 2);
+      await split.focus();
+      await carol.keyboard.press('ArrowRight');
+      const shared = (await sidebar.boundingBox())!.width;
+      await carol.getByTestId(`rail-account-${daveId}`).click();
+      assert.equal(await activeAccount(carol), daveId);
+      assert.ok(Math.abs((await sidebar.boundingBox())!.width - shared) <= 2, 'the same width in both accounts');
       await split.dblclick();
       assert.ok(Math.abs((await sidebar.boundingBox())!.width - 360) <= 2, 'a double click goes back to the usual width');
     });

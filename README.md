@@ -67,7 +67,8 @@ checked byte for byte against libsession.
   skin tones. Reactions offer your 6 most recent ones and **+** for all the others; the composer
   has an emoji button. Emojis the system cannot draw are left out.
 - **Resizable panes**: drag the divider between the conversation list and the conversation (or
-  focus it and use the arrow keys; a double click resets it). The width is kept per account.
+  focus it and use the arrow keys; a double click resets it). The width is kept, encrypted with
+  the settings of the open accounts (the same for all of them, so switching does not jump).
 - **Duress passwords** (Settings → Security), for when someone forces you to unlock Session Web.
   They are entered like the app password, and nothing on the screen shows that one was used.
   - *Delete chats*: deletes every chat of the account in this browser and in its swarm (a signed
