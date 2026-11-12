@@ -43,10 +43,7 @@ import {
 import { useAttachmentUrl, useNow } from './hooks';
 import { copyText, downloadBlob, extensionFor, formatBytes, formatClock, formatDuration, formatRemaining, isGroup, snippetFor } from './util';
 import { MessageText } from './markdown';
-
-// session-desktop DEFAULT_RECENT_REACTS
-const RECENT_REACTIONS = ['😂', '🥰', '😢', '😡', '😮', '😈'];
-const MORE_REACTIONS = ['👍', '👎', '❤️', '🔥', '🎉', '🙏', '👏', '😍', '🤔', '😎', '💯', '✅', '👀', '🙌', '😅', '🤣', '😭', '😬', '🤝', '💪'];
+import { EmojiPicker, ReactionBar } from './emoji/picker';
 
 export type LightboxItem = { message: Message; attachment: Attachment };
 
@@ -169,25 +166,7 @@ function ClickToTrustSender(props: { client: SessionClient; message: Message }) 
   );
 }
 
-type Overlay = null | { kind: 'menu'; x?: number; y?: number; anchor?: Anchor } | { kind: 'react'; anchor: Anchor };
-
-function ReactionPanel(props: { anchor: Anchor; onPick: (emoji: string) => void; onClose: () => void }) {
-  return (
-    <Popover anchor={props.anchor} onClose={props.onClose} class="react-panel" testId="reaction-panel">
-      {[...RECENT_REACTIONS, ...MORE_REACTIONS].map(e => (
-        <button
-          key={e}
-          onClick={() => {
-            props.onClose();
-            props.onPick(e);
-          }}
-        >
-          {e}
-        </button>
-      ))}
-    </Popover>
-  );
-}
+type Overlay = null | { kind: 'menu'; x?: number; y?: number; anchor?: Anchor } | { kind: 'react'; anchor: Anchor } | { kind: 'picker'; anchor: Anchor };
 
 /** session-desktop useDeleteMessagesCb: "Delete on this device only" / "Delete for everyone" (Note to Self: "on all my devices") */
 function DeleteMessageDialog(props: { client: SessionClient; message: Message; onClose: () => void }) {
@@ -343,26 +322,37 @@ export function MessageItem(props: {
     items.push(del);
     return items;
   };
-  const quickReactions = canReact ? (
-    <div class="quick-reacts">
-      {RECENT_REACTIONS.map(e => (
-        <button
-          key={e}
-          onClick={() => {
-            setOverlay(null);
-            react(e);
-          }}
-        >
-          {e}
-        </button>
-      ))}
-    </div>
+  // session-desktop MessageReactBar: the recently used reactions, and + for all emojis
+  const reactionBar = canReact ? (
+    <ReactionBar
+      recent={client.settings.recentReactions}
+      onPick={e => {
+        setOverlay(null);
+        react(e);
+      }}
+      onMore={anchor => setOverlay({ kind: 'picker', anchor })}
+    />
   ) : null;
 
   const dialogs = (
     <>
-      {overlay?.kind === 'menu' && <ContextMenu x={overlay.x} y={overlay.y} anchor={overlay.anchor} items={menuItems()} header={quickReactions} onClose={() => setOverlay(null)} />}
-      {overlay?.kind === 'react' && <ReactionPanel anchor={overlay.anchor} onPick={react} onClose={() => setOverlay(null)} />}
+      {overlay?.kind === 'menu' && <ContextMenu x={overlay.x} y={overlay.y} anchor={overlay.anchor} items={menuItems()} header={reactionBar} onClose={() => setOverlay(null)} />}
+      {overlay?.kind === 'react' && (
+        <Popover anchor={overlay.anchor} onClose={() => setOverlay(null)} class="react-popover" testId="reaction-panel">
+          {reactionBar}
+        </Popover>
+      )}
+      {overlay?.kind === 'picker' && (
+        <EmojiPicker
+          anchor={overlay.anchor}
+          recent={client.settings.recentEmojis}
+          skinTone={client.settings.emojiSkinTone}
+          onSkinTone={t => client.updateSettings({ emojiSkinTone: t })}
+          onPick={react}
+          onClose={() => setOverlay(null)}
+          label="React with an emoji"
+        />
+      )}
       {confirmDel &&
         (m.deleted ? (
           <Confirm

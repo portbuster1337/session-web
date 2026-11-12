@@ -49,9 +49,25 @@ checked byte for byte against libsession.
 
 ## Beyond the official apps
 
-- **Several accounts in one browser.** Each account has its own app password; unlocking with a
-  password opens its account. To switch, lock and unlock with the other password
-  (Settings → Add Account adds one).
+- **Several accounts, like Telegram** (`src/client/session.ts`, `src/ui/accounts.tsx`). An account
+  sidebar on the left lists your accounts. Each account has its own app password: the lock screen
+  opens the account of the password you enter, and the others open right in the sidebar with
+  theirs (once per session). Open accounts stay open, keep receiving messages and notifications,
+  and show their unread count, until you lock Session Web, which locks all of them. **Add Account**
+  (the + in the sidebar, or Settings) takes everything on one screen: the recovery password and an
+  app password, or a new account's name, recovery password and app password, or the app password
+  of an account already in this browser; the new account starts out with the same appearance and
+  connection.
+  The lock screen never lists accounts. Accounts that have been open together list each other
+  (name, picture, order) so the sidebar shows them while locked; each keeps that list in its own
+  encrypted space, and only lists the accounts it was open with. Decoy accounts are never listed
+  with others, and an account can be kept separate (Settings → Security → Account list).
+- **Emoji picker** (`src/ui/emoji/`), like Session Desktop's (emoji-mart's data, about 1,900
+  emojis, loaded from this site the first time it opens): search, categories, frequently used,
+  skin tones. Reactions offer your 6 most recent ones and **+** for all the others; the composer
+  has an emoji button. Emojis the system cannot draw are left out.
+- **Resizable panes**: drag the divider between the conversation list and the conversation (or
+  focus it and use the arrow keys; a double click resets it). The width is kept per account.
 - **Duress passwords** (Settings → Security), for when someone forces you to unlock Session Web.
   They are entered like the app password, and nothing on the screen shows that one was used.
   - *Delete chats*: deletes every chat of the account in this browser and in its swarm (a signed
@@ -116,7 +132,8 @@ apps, so it works in them and vice versa.
 | `src/core/net/` | onion requests, service node pool, paths, swarms, file server |
 | `src/core/net/tls.ts`, `wisp.ts`, `wispTransport.ts` | TLS 1.3 in the browser, Wisp, the relays |
 | `src/core/vault.ts` | the encrypted local storage: accounts, passwords, duress passwords |
-| `src/client/accounts.ts` | several accounts in one browser, duress passwords, decoy accounts |
+| `src/client/accounts.ts` | several accounts in one browser, duress passwords, decoy accounts, account lists |
+| `src/client/session.ts` | the accounts open at once (the account sidebar) |
 | `src/client/` | the client: messages, requests, groups, sync, media |
 | `src/ui/` | the Preact UI |
 | `server/relay.mjs` | the zero-dependency Wisp relay and static file server |
@@ -156,4 +173,6 @@ of the same user, so the browser keeps its encrypted data in that origin's stora
 
 ## License
 
-GPL-3.0, like the official Session clients.
+GPL-3.0, like the official Session clients. The emoji list (`src/ui/emoji/data.json`, made by
+`scripts/gen-emoji.mjs`) comes from emoji-mart's data (MIT license, Copyright (c) Missive), like
+Session Desktop's; the icons are Lucide (ISC license).

@@ -55,7 +55,8 @@ export function revokeAllObjectUrls() {
   cache.clear();
 }
 
-function useCachedUrl(key: string | null, load: () => Promise<Uint8Array | undefined>, type: string): string | null {
+/** An object URL for decrypted bytes, shared and revoked when no longer shown (and on lock). */
+export function useCachedUrl(key: string | null, load: () => Promise<Uint8Array | undefined>, type: string): string | null {
   const [url, setUrl] = useState<string | null>(() => (key ? cache.get(key)?.url ?? null : null));
   useEffect(() => {
     if (!key) {
@@ -85,6 +86,16 @@ export function useAvatarUrl(client: SessionClient, convoId: string): string | n
   const ready = av?.state === 'ready';
   const key = ready ? `avatar:${isMe ? 'me' : convoId}:${av!.url}` : null;
   return useCachedUrl(key, () => client.getAvatarBytes(isMe ? 'me' : convoId), av?.contentType || 'image/webp');
+}
+
+/** Re-render whenever one of these clients changes. */
+export function useClients(clients: Array<SessionClient>) {
+  const [, force] = useReducer((x: number) => x + 1, 0);
+  const ids = clients.map(c => c.sessionId).join(',');
+  useEffect(() => {
+    const offs = clients.map(c => c.subscribe(() => force(0)));
+    return () => offs.forEach(off => off());
+  }, [ids]);
 }
 
 export function useNow(intervalMs = 1000) {

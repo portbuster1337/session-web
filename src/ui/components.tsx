@@ -250,6 +250,11 @@ export function Popover(props: {
   class?: string;
   role?: 'menu' | 'dialog';
   testId?: string;
+  /** what gets the focus when it opens (default: the first button) */
+  focus?: string;
+  label?: string;
+  /** next to the anchor: above or below it (default), or on its right */
+  placement?: 'auto' | 'right';
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState<{ x: number; y: number } | null>(null);
@@ -261,7 +266,10 @@ export function Popover(props: {
     const r = el.getBoundingClientRect();
     let x = props.x ?? 0;
     let y = props.y ?? 0;
-    if (props.anchor) {
+    if (props.anchor && props.placement === 'right') {
+      x = props.anchor.right + 8;
+      y = props.anchor.top;
+    } else if (props.anchor) {
       const a = props.anchor;
       x = a.left;
       y = a.top - r.height - 6;
@@ -269,6 +277,13 @@ export function Popover(props: {
     }
     setPos({ x: Math.max(4, Math.min(x, window.innerWidth - r.width - 8)), y: Math.max(4, Math.min(y, window.innerHeight - r.height - 8)) });
   }, [props.x, props.y, props.anchor]);
+  // the focus goes in once it is placed (hidden until then, it could not take it)
+  const focused = useRef(false);
+  useLayoutEffect(() => {
+    if (!pos || focused.current) return;
+    focused.current = true;
+    ref.current?.querySelector<HTMLElement>(props.focus ?? 'button')?.focus({ preventScroll: true });
+  }, [pos]);
   useEffect(() => {
     const inside = (e: Event) => !!ref.current && e.target instanceof Node && ref.current.contains(e.target);
     const outside = (e: Event) => !inside(e) && close.current();
@@ -286,7 +301,6 @@ export function Popover(props: {
     document.addEventListener('keydown', onKey, true);
     window.addEventListener('blur', dismiss);
     window.addEventListener('resize', dismiss);
-    ref.current?.querySelector<HTMLElement>('button')?.focus({ preventScroll: true });
     return () => {
       document.removeEventListener('mousedown', outside, true);
       document.removeEventListener('wheel', outside, true);
@@ -302,6 +316,7 @@ export function Popover(props: {
         class={`popover ${props.class ?? ''}`}
         ref={ref}
         role={props.role}
+        aria-label={props.label}
         data-testid={props.testId}
         style={pos ? { left: `${pos.x}px`, top: `${pos.y}px` } : { left: '0px', top: '0px', visibility: 'hidden' }}
       >

@@ -98,17 +98,17 @@ async function step<T>(what: string, fn: () => Promise<T>): Promise<T> {
   }
 }
 
+/** the first account of a browser: name, recovery password and app password on one screen */
 async function createAccount(page: Page, name: string) {
   await page.getByRole('button', { name: 'Create account' }).click();
-  const words = (await page.getByTestId('mnemonic').locator('li').allInnerTexts()).map(w => w.replace(/^\d+\s*/, '').trim());
+  const form = page.getByTestId('create-account-form');
+  const words = (await form.getByTestId('mnemonic').locator('li').allInnerTexts()).map(w => w.replace(/^\d+\s*/, '').trim());
   assert.equal(words.length, 13);
-  await page.getByLabel('I have saved my recovery password').check();
-  await page.getByRole('button', { name: 'Continue' }).click();
-  await page.getByPlaceholder('Enter a display name').fill(name);
-  await page.getByRole('button', { name: 'Continue' }).click();
-  await page.getByTestId('password').fill(PASSWORD);
-  await page.getByTestId('password2').fill(PASSWORD);
-  await page.getByRole('button', { name: 'Create account' }).click();
+  await form.getByPlaceholder('Enter a display name').fill(name);
+  await form.getByLabel('I have saved my recovery password').check();
+  await form.getByTestId('password').fill(PASSWORD);
+  await form.getByTestId('password2').fill(PASSWORD);
+  await form.getByRole('button', { name: 'Create account' }).click();
   await page.locator('.sidebar').waitFor();
   const id = (await page.locator('.empty-main .mono').innerText()).trim();
   assert.match(id, /^05[0-9a-f]{64}$/);
@@ -166,6 +166,8 @@ async function unlock(page: Page, password: string) {
 
 /** the Account ID shown when no conversation is open */
 const shownAccountId = async (page: Page) => (await page.locator('.empty-main .mono').innerText()).trim();
+/** the account shown, from the account sidebar (accounts reopen the conversation they last showed) */
+const activeAccount = async (page: Page) => ((await page.locator('.rail-account[aria-current="true"]').getAttribute('data-testid')) ?? '').replace('rail-account-', '');
 
 /** the theme (and primary color) on the page, once it is applied */
 async function expectTheme(page: Page, theme: string, accent?: string) {
@@ -350,14 +352,34 @@ test(
       assert.ok(v.t > 0, 'video playback advanced');
     });
 
-    await step('bob replies, reacts, and alice sees both', async () => {
+    await step('bob replies, reacts with an emoji from the full picker (search, skin tone), and alice sees both', async () => {
       await sendText(bob, 'Hi Alice!');
       const m = message(bob, 'Hello Bob, from the browser');
       await m.hover();
       await m.getByRole('button', { name: 'React' }).click();
-      await bob.getByTestId('reaction-panel').locator('button', { hasText: '👍' }).click();
+      // session-desktop: the recently used reactions, and + for all emojis
+      const bar = bob.getByTestId('reaction-panel');
+      assert.deepEqual(await bar.locator('button[aria-label^="React with"]').allInnerTexts(), ['😂', '🥰', '😢', '😡', '😮', '😈']);
+      await bar.getByTestId('reaction-emoji-panel-button').click();
+      const picker = bob.getByTestId('emoji-picker');
+      await picker.locator('section[data-cat="flags"] .ep-emoji').first().waitFor();
+      assert.ok((await picker.locator('.ep-emoji').count()) > 1000, 'all the emojis');
+      await picker.getByTestId('emoji-search').fill('thumbs up');
+      await picker.locator('.ep-emoji').first().waitFor();
+      assert.equal(await picker.locator('.ep-emoji').first().innerText(), '👍');
+      await picker.getByTestId('emoji-skin-tone').click();
+      await picker.getByRole('option', { name: 'Medium', exact: true }).click();
+      assert.equal(await picker.locator('.ep-emoji').first().innerText(), '👍🏽');
+      await picker.locator('.ep-emoji').first().click();
+      await picker.waitFor({ state: 'detached' });
+      await m.locator('.reaction', { hasText: '👍🏽' }).waitFor();
       await message(alice, 'Hi Alice!').waitFor({ timeout: NET });
-      await message(alice, 'Hello Bob, from the browser').locator('.reaction', { hasText: '👍' }).waitFor({ timeout: NET });
+      await message(alice, 'Hello Bob, from the browser').locator('.reaction', { hasText: '👍🏽' }).waitFor({ timeout: NET });
+      // it is now the first of bob's quick reactions
+      await m.hover();
+      await m.getByRole('button', { name: 'React' }).click();
+      assert.equal(await bob.getByTestId('reaction-panel').locator('button[aria-label^="React with"]').first().innerText(), '👍🏽');
+      await bob.keyboard.press('Escape');
     });
 
     await step('Markdown: formatting shows on the other side; HTML, Markdown links and images stay text', async () => {
@@ -561,9 +583,9 @@ test(
     await step('sign in on a new browser with the recovery password: profile, contacts, groups, chats, media and reactions come back', async () => {
       const restored = await openBrowser('alice-restored');
       await restored.getByRole('button', { name: 'I have an account' }).click();
+      // the recovery password and the app password on one screen
       await restored.getByTestId('recovery-input').fill(a.mnemonic);
       await restored.locator('.info-box', { hasText: a.id }).waitFor();
-      await restored.getByRole('button', { name: 'Continue' }).click();
       await restored.getByTestId('password').fill(PASSWORD);
       await restored.getByTestId('password2').fill(PASSWORD);
       await restored.getByRole('button', { name: 'Sign in' }).click();
@@ -583,7 +605,7 @@ test(
       await convoRow(restored, b.id).click({ timeout: NET });
       await title(restored, 'Bob Web').waitFor({ timeout: NET });
       await message(restored, 'Hi Alice!').waitFor({ timeout: NET });
-      await message(restored, 'Hello Bob, from the browser').locator('.reaction', { hasText: '👍' }).waitFor({ timeout: NET });
+      await message(restored, 'Hello Bob, from the browser').locator('.reaction', { hasText: '👍🏽' }).waitFor({ timeout: NET });
       await imageSize(restored.locator('.msg-row.out', { hasText: 'a photo' }).locator('.att-image img'));
       // carol's requests were deleted from the swarm when alice deleted/blocked them
       await restored.getByRole('button', { name: 'Settings' }).first().click();
@@ -614,37 +636,86 @@ test(
     });
 
     let daveId = '';
-    await step('several accounts in one browser, each opened by its own app password', async () => {
-      await carol.getByRole('button', { name: 'Settings' }).first().click();
-      await carol.getByTestId('add-account-settings-menu-item').click();
-      await confirm(carol, 'Add Account', /locks this account first/);
-      await carol.getByRole('heading', { name: 'Add an account' }).waitFor();
-      await carol.getByRole('button', { name: 'Create account' }).click();
-      await carol.getByLabel('I have saved my recovery password').check();
-      await carol.getByRole('button', { name: 'Continue' }).click();
-      await carol.getByPlaceholder('Enter a display name').fill('Dave Web');
-      await carol.getByRole('button', { name: 'Continue' }).click();
-      await carol.getByTestId('password').fill(PASSWORD);
-      await carol.getByTestId('password2').fill(PASSWORD);
-      await carol.getByRole('button', { name: 'Create account' }).click();
-      await carol.getByText('This password is already used in this browser').waitFor({ timeout: 60_000 });
-      await carol.getByTestId('password').fill(PASSWORD2);
-      await carol.getByTestId('password2').fill(PASSWORD2);
-      await carol.getByRole('button', { name: 'Create account' }).click();
-      await carol.locator('.sidebar').waitFor({ timeout: 60_000 });
+    await step('several accounts, like Telegram: an account sidebar, adding one on one screen, switching without the lock screen', async () => {
+      const rail = carol.getByTestId('account-rail');
+      const tile = (id: string) => carol.getByTestId(`rail-account-${id}`);
+      await carol.getByTestId('rail-add-account').click();
+      const dlg = carol.getByRole('dialog', { name: 'Add Account' });
+      await dlg.getByTestId('add-account-create').click();
+      await dlg.getByPlaceholder('Enter a display name').fill('Dave Web');
+      await dlg.getByLabel('I have saved my recovery password').check();
+      await dlg.getByTestId('password').fill(PASSWORD);
+      await dlg.getByTestId('password2').fill(PASSWORD);
+      await dlg.getByRole('button', { name: 'Create account' }).click();
+      await dlg.getByText('This password is already used in this browser').waitFor({ timeout: 60_000 });
+      await dlg.getByTestId('password').fill(PASSWORD2);
+      await dlg.getByTestId('password2').fill(PASSWORD2);
+      await dlg.getByRole('button', { name: 'Create account' }).click();
+      await dlg.waitFor({ state: 'detached', timeout: 60_000 });
       daveId = await shownAccountId(carol);
       assert.match(daveId, /^05[0-9a-f]{64}$/);
       assert.notEqual(daveId, c.id);
+      assert.equal(await rail.locator('.rail-account').count(), 2);
+      assert.equal(await tile(daveId).getAttribute('aria-current'), 'true');
       await carol.locator('.net-dot.online').waitFor({ timeout: NET });
+
+      // both stay open: switching needs no password, and the other one keeps receiving messages
+      await tile(c.id).click();
+      assert.equal(await activeAccount(carol), c.id);
+      await convoRow(carol, a.id).waitFor();
+      await startConversation(alice, daveId);
+      await sendText(alice, 'Hello Dave, are you there?');
+      await tile(daveId).locator('.rail-badge').waitFor({ timeout: NET });
+      await tile(daveId).click();
+      assert.equal(await activeAccount(carol), daveId);
+      assert.equal(await shownAccountId(carol), daveId);
+      await carol.getByTestId('message-request-banner').waitFor();
+      await tile(c.id).click();
+      await carol.locator('[data-testid=conversation-title]').waitFor();
+      assert.equal(await carol.locator('.convo-row.active').count(), 1, 'an account shows the conversation it showed before');
+      await tile(daveId).click();
+
+      // locked: one password opens one account, which lists the other (locked) one
       await lock(carol);
       await unlock(carol, PASSWORD);
       assert.equal(await shownAccountId(carol), c.id, 'the first password opens the first account');
-      await lock(carol);
-      await unlock(carol, PASSWORD2);
-      assert.equal(await shownAccountId(carol), daveId, 'the second password opens the second account');
+      await tile(daveId).locator('.rail-locked').waitFor();
+      assert.match((await tile(daveId).getAttribute('aria-label')) ?? '', /Dave Web \(locked\)/);
+      await tile(daveId).click();
+      const pop = carol.getByTestId('unlock-popover');
+      await pop.getByTestId('rail-unlock-password').fill('not the password');
+      await pop.getByRole('button', { name: 'Unlock' }).click();
+      await pop.getByText('Incorrect password').waitFor({ timeout: 60_000 });
+      await pop.getByTestId('rail-unlock-password').fill(PASSWORD2);
+      await pop.getByRole('button', { name: 'Unlock' }).click();
+      await pop.waitFor({ state: 'detached', timeout: 60_000 });
+      assert.equal(await shownAccountId(carol), daveId, 'opened in the sidebar, without the lock screen');
       await carol.getByRole('button', { name: 'Settings' }).first().click();
       assert.equal(await carol.getByTestId('display-name').inputValue(), 'Dave Web');
       await carol.keyboard.press('Escape');
+      assertOnlyCiphertext(await dumpBrowserStorage(carol), [c.id, daveId, 'Dave Web', 'Carol Web'], []);
+    });
+
+    await step('the divider between the conversation list and the conversation can be dragged; the width is kept', async () => {
+      const sidebar = carol.locator('.sidebar');
+      const split = carol.getByTestId('sidebar-splitter');
+      const before = (await sidebar.boundingBox())!.width;
+      const box = (await split.boundingBox())!;
+      await carol.mouse.move(box.x + box.width / 2, box.y + 200);
+      await carol.mouse.down();
+      await carol.mouse.move(box.x + 160, box.y + 200, { steps: 6 });
+      await carol.mouse.up();
+      const wider = (await sidebar.boundingBox())!.width;
+      assert.ok(Math.abs(wider - (before + 160)) <= 4, `${before} -> ${wider}`);
+      await split.focus();
+      await carol.keyboard.press('ArrowLeft');
+      assert.ok(Math.abs((await sidebar.boundingBox())!.width - (wider - 16)) <= 2);
+      const kept = (await sidebar.boundingBox())!.width;
+      await lock(carol);
+      await unlock(carol, PASSWORD2);
+      assert.ok(Math.abs((await sidebar.boundingBox())!.width - kept) <= 2, 'kept (encrypted with the account settings)');
+      await split.dblclick();
+      assert.ok(Math.abs((await sidebar.boundingBox())!.width - 360) <= 2, 'a double click goes back to the usual width');
     });
 
     await step('public relays: switching from the relay on this computer to Wasmer (AnuraOS as the fallback); still online', async () => {
@@ -693,6 +764,7 @@ test(
       await unlock(alice, DECOY_PASSWORD);
       const decoyId = await shownAccountId(alice);
       assert.notEqual(decoyId, a.id, 'a different account');
+      assert.equal(await alice.getByTestId('account-rail').locator('.rail-account').count(), 1, 'the sidebar lists no other account');
       await alice.locator('.convo-row', { hasText: 'Aunt Matilda' }).click();
       await message(alice, 'Are you coming for dinner on Sunday?').waitFor();
       await alice.locator('.msg-row.out', { hasText: 'Yes, I will bring a cake' }).waitFor();
@@ -748,7 +820,6 @@ test(
       const again = await openBrowser('bob-restored');
       await again.getByRole('button', { name: 'I have an account' }).click();
       await again.getByTestId('recovery-input').fill(b.mnemonic);
-      await again.getByRole('button', { name: 'Continue' }).click();
       await again.getByTestId('password').fill(PASSWORD);
       await again.getByTestId('password2').fill(PASSWORD);
       await again.getByRole('button', { name: 'Sign in' }).click();

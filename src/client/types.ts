@@ -134,7 +134,20 @@ export type Settings = {
   autoLockMinutes: number;
   /** the "Message Requests" banner was hidden (it comes back with the next new request) */
   hideMessageRequests: boolean;
+  /** the reactions offered first, most recent first (session-desktop recent_reactions) */
+  recentReactions: Array<string>;
+  /** recently used emojis, first in the emoji picker */
+  recentEmojis: Array<string>;
+  /** the emoji picker's skin tone (0: default, 1-5: light to dark) */
+  emojiSkinTone: number;
+  /** listed in the account sidebar of the other accounts of this browser (client/session.ts) */
+  listWithOtherAccounts: boolean;
+  /** the width of the conversation list, in pixels */
+  sidebarWidth: number;
 };
+
+/** session-desktop DEFAULT_RECENT_REACTS */
+export const DEFAULT_RECENT_REACTIONS = ['😂', '🥰', '😢', '😡', '😮', '😈'];
 
 export const DEFAULT_SETTINGS: Settings = {
   relayMode: 'auto',
@@ -150,6 +163,11 @@ export const DEFAULT_SETTINGS: Settings = {
   notifications: false,
   notificationContent: 'none',
   autoLockMinutes: 30,
+  recentReactions: DEFAULT_RECENT_REACTIONS,
+  recentEmojis: [],
+  emojiSkinTone: 0,
+  listWithOtherAccounts: true,
+  sidebarWidth: 360,
 };
 
 export type AccountRecord = {

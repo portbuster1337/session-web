@@ -13,17 +13,22 @@ export async function requestNotificationPermission(): Promise<boolean> {
   return notificationsAllowed;
 }
 
-export function clientHooks(): ClientHooks {
+/** what a click on a notification opens */
+export type OpenConversation = { accountId: string; convoId: string };
+
+/** `several`: whether several accounts are open (notifications then say which one, unless they must not show names) */
+export function clientHooks(several: () => boolean = () => false): ClientHooks {
   if ('Notification' in window && Notification.permission === 'granted') notificationsAllowed = true;
   return {
     isVisible: () => document.visibilityState === 'visible' && document.hasFocus(),
-    notify: ({ title, body, convoId }) => {
+    notify: ({ title, body, convoId, account, private: anonymous }) => {
       if (!notificationsAllowed) return;
       try {
-        const n = new Notification(title, { body, tag: convoId, silent: false });
+        const shown = several() && !anonymous && account.name ? `${title} · ${account.name}` : title;
+        const n = new Notification(shown, { body, tag: `${account.id}:${convoId}`, silent: false });
         n.onclick = () => {
           window.focus();
-          window.dispatchEvent(new CustomEvent('open-conversation', { detail: convoId }));
+          window.dispatchEvent(new CustomEvent<OpenConversation>('open-conversation', { detail: { accountId: account.id, convoId } }));
           n.close();
         };
       } catch {

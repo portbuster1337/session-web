@@ -1,8 +1,8 @@
-import { useEffect, useLayoutEffect, useState } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import type { SessionClient } from '../client/client';
 import type { Conversation } from '../client/types';
-import { Avatar, ContextMenu, DialogHost, Modal, Toasts, confirmDialog, toast, type MenuItem } from './components';
-import { useClient, useMediaQuery, revokeAllObjectUrls } from './hooks';
+import { Avatar, ContextMenu, DialogHost, Modal, Spinner, Toasts, confirmDialog, toast, type MenuItem } from './components';
+import { useClient, useMediaQuery } from './hooks';
 import { ConversationView } from './conversation';
 import { NewConversationDialog, NewGroupDialog, SettingsDialog } from './dialogs';
 import { conversationActions } from './actions';
@@ -11,12 +11,80 @@ import { t } from './strings';
 import { formatTime, isGroup } from './util';
 import { ArrowLeft, EyeOff, MessageSquarePlus, MessageSquareWarning, Pin, Plus, Timer, Users } from './icons';
 import { applyTheme, onSystemThemeChange, themeForSystem } from './theme';
-import { relaysFor, transport } from './relays';
+import { relaysFor } from './relays';
+import { lockEverything, session } from './session';
+import { AccountRail, AddAccountDialog, useSession } from './accounts';
+import type { OpenConversation } from './platform';
+import { syncDecoySettings } from '../client/accounts';
 
-type DialogState = null | 'new' | 'group' | 'settings' | 'name';
+type DialogState = null | 'new' | 'group' | 'settings' | 'name' | 'add-account';
 type MenuState = { x: number; y: number; items: Array<MenuItem> } | null;
 
-export function App(props: { client: SessionClient; onLock: () => void; onAddAccount: () => void }) {
+/** The open accounts: the one shown, and what is about all of them (locking, the title, notifications). */
+export function Shell() {
+  useSession();
+  const client = session.active;
+
+  useEffect(() => {
+    // auto-lock after inactivity: the shortest time any open account asks for
+    let last = Date.now();
+    const bump = () => (last = Date.now());
+    const events = ['mousemove', 'keydown', 'mousedown', 'touchstart', 'wheel'];
+    events.forEach(e => window.addEventListener(e, bump, { passive: true }));
+    const timer = setInterval(() => {
+      const mins = Math.min(...[...session.clients.values()].map(c => c.settings.autoLockMinutes || Infinity));
+      if (Number.isFinite(mins) && Date.now() - last > mins * 60000) lockEverything();
+    }, 15000);
+    const onFocus = () => session.pollAll();
+    const onHide = () => void session.flushAll();
+    // a notification of another account: show that account, with the conversation
+    const onOpen = (e: Event) => {
+      const { accountId, convoId } = (e as CustomEvent<OpenConversation>).detail;
+      if (accountId === session.activeId || !session.clients.has(accountId)) return;
+      session.lastOpen.set(accountId, convoId);
+      session.switchTo(accountId);
+    };
+    window.addEventListener('focus', onFocus);
+    window.addEventListener('pagehide', onHide);
+    window.addEventListener('open-conversation', onOpen);
+    (window as unknown as { __lock?: () => void }).__lock = () => lockEverything();
+    return () => {
+      events.forEach(e => window.removeEventListener(e, bump));
+      clearInterval(timer);
+      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('pagehide', onHide);
+      window.removeEventListener('open-conversation', onOpen);
+    };
+  }, []);
+
+  useEffect(() => {
+    const update = () => {
+      let n = 0;
+      for (const c of session.clients.values()) n += c.totalUnread();
+      const title = n ? `(${n}) Session Web` : 'Session Web';
+      if (document.title !== title) document.title = title;
+    };
+    update();
+    const offs = [...session.clients.values()].map(c => c.subscribe(update));
+    return () => offs.forEach(off => off());
+  }, [session.version]);
+
+  if (!client) {
+    return (
+      <div class="center-screen">
+        <Spinner />
+      </div>
+    );
+  }
+  return <App key={client.sessionId} client={client} />;
+}
+
+/** the conversation list's width: between these, and leaving room for the conversation */
+const MIN_SIDEBAR = 240;
+const MAX_SIDEBAR = 720;
+const DEFAULT_SIDEBAR = 360;
+
+export function App(props: { client: SessionClient }) {
   const { client } = props;
   useClient(client);
   const { theme, primaryColor, followSystemTheme } = client.settings;
@@ -25,9 +93,11 @@ export function App(props: { client: SessionClient; onLock: () => void; onAddAcc
 
   const { relayMode, customRelays } = client.settings;
   useEffect(() => {
-    const before = transport.relayList.join('\n');
-    transport.setRelays(relaysFor({ relayMode, customRelays }));
-    if (transport.relayList.join('\n') !== before) client.pollNow();
+    const t = session.transportOf(client);
+    if (!t) return;
+    const before = t.relayList.join('\n');
+    t.setRelays(relaysFor({ relayMode, customRelays }));
+    if (t.relayList.join('\n') !== before) client.pollNow();
   }, [relayMode, customRelays.join('\n')]);
 
   // "Auto Dark Mode": the dark or light variant of the theme, following the system (session-desktop)
@@ -40,48 +110,31 @@ export function App(props: { client: SessionClient; onLock: () => void; onAddAcc
     check();
     return onSystemThemeChange(check);
   }, [client, followSystemTheme]);
-  const [openId, setOpenId] = useState<string | null>(null);
+  const [openId, setOpenId] = useState<string | null>(() => {
+    const id = session.lastOpen.get(client.sessionId);
+    return id && client.convos.has(id) ? id : null;
+  });
+  useEffect(() => {
+    session.lastOpen.set(client.sessionId, openId);
+  }, [openId]);
+  // not shown any more (another account is): nothing of it is on screen
+  useEffect(() => () => void (client.openConvo = null), []);
   // 'requests' is session-desktop's "Message Requests" overlay of the left pane
-  const [tab, setTab] = useState<'chats' | 'requests'>('chats');
+  const [tab, setTab] = useState<'chats' | 'requests'>(() => (openId && client.isIncomingRequest(openId) ? 'requests' : 'chats'));
   const [dialog, setDialog] = useState<DialogState>(null);
   const [query, setQuery] = useState('');
   const [menu, setMenu] = useState<MenuState>(null);
   const narrow = useMediaQuery('(max-width: 820px)');
 
   useEffect(() => {
-    const n = client.totalUnread();
-    document.title = n ? `(${n}) Session Web` : 'Session Web';
-  });
-
-  useEffect(() => {
     const onOpen = (e: Event) => {
-      const id = (e as CustomEvent<string>).detail;
-      setTab(client.isIncomingRequest(id) ? 'requests' : 'chats');
-      setOpenId(id);
+      const { accountId, convoId } = (e as CustomEvent<OpenConversation>).detail;
+      if (accountId !== client.sessionId) return;
+      setTab(client.isIncomingRequest(convoId) ? 'requests' : 'chats');
+      setOpenId(convoId);
     };
     window.addEventListener('open-conversation', onOpen);
-    const onFocus = () => client.pollNow();
-    window.addEventListener('focus', onFocus);
-    return () => {
-      window.removeEventListener('open-conversation', onOpen);
-      window.removeEventListener('focus', onFocus);
-    };
-  }, [client]);
-
-  // auto-lock after inactivity
-  useEffect(() => {
-    let last = Date.now();
-    const bump = () => (last = Date.now());
-    const events = ['mousemove', 'keydown', 'mousedown', 'touchstart', 'wheel'];
-    events.forEach(e => window.addEventListener(e, bump, { passive: true }));
-    const timer = setInterval(() => {
-      const mins = client.settings.autoLockMinutes;
-      if (mins > 0 && Date.now() - last > mins * 60000) props.onLock();
-    }, 15000);
-    return () => {
-      events.forEach(e => window.removeEventListener(e, bump));
-      clearInterval(timer);
-    };
+    return () => window.removeEventListener('open-conversation', onOpen);
   }, [client]);
 
   // after signing in, ask for a name only if none was found in the synced profile
@@ -108,10 +161,22 @@ export function App(props: { client: SessionClient; onLock: () => void; onAddAcc
   const showList = !narrow || !openId;
   const showConvo = !narrow || !!openId;
 
+  // the divider between the conversation list and the conversation can be dragged
+  const sidebarRef = useRef<HTMLElement>(null);
+  const [width, setWidth] = useState(client.settings.sidebarWidth || DEFAULT_SIDEBAR);
+  const saveWidth = (w: number) => {
+    setWidth(w);
+    if (w === client.settings.sidebarWidth) return;
+    client.updateSettings({ sidebarWidth: w });
+    // the decoy accounts look like this one
+    void syncDecoySettings(client, { sidebarWidth: w }).catch(() => undefined);
+  };
+
   return (
     <div class="app">
+      {showList && <AccountRail active={client} onAdd={() => setDialog('add-account')} />}
       {showList && (
-        <aside class="sidebar">
+        <aside class="sidebar" ref={sidebarRef} style={narrow ? undefined : { width: `${width}px` }}>
           <header class="sidebar-header">
             {tab === 'requests' ? (
               <button class="icon-btn" aria-label="Back" data-testid="requests-back" onClick={() => setTab('chats')}>
@@ -197,6 +262,7 @@ export function App(props: { client: SessionClient; onLock: () => void; onAddAcc
           </nav>
         </aside>
       )}
+      {!narrow && <Splitter target={sidebarRef} width={width} onDone={saveWidth} />}
       {showConvo && (
         <main class="main-pane">
           {openId && client.convos.get(openId) ? (
@@ -247,8 +313,8 @@ export function App(props: { client: SessionClient; onLock: () => void; onAddAcc
         <SettingsDialog
           client={client}
           onClose={() => setDialog(null)}
-          onLock={props.onLock}
-          onAddAccount={props.onAddAccount}
+          onLock={() => lockEverything()}
+          onAddAccount={() => setDialog('add-account')}
           onOpen={id => {
             setDialog(null);
             setTab('chats');
@@ -262,6 +328,7 @@ export function App(props: { client: SessionClient; onLock: () => void; onAddAcc
         />
       )}
       {dialog === 'name' && <DisplayNameDialog client={client} onClose={() => setDialog(null)} />}
+      {dialog === 'add-account' && <AddAccountDialog client={client} onClose={() => setDialog(null)} />}
       <DialogHost />
       {menu && <ContextMenu x={menu.x} y={menu.y} items={menu.items} onClose={() => setMenu(null)} />}
       <Toasts />
@@ -376,11 +443,69 @@ function DisplayNameDialog(props: { client: SessionClient; onClose: () => void }
   );
 }
 
-/** Locks the account and reloads (nothing of it stays in memory); `hash` says what to show next. */
-export function lockAndReload(client: SessionClient, hash?: string) {
-  void client.lock().finally(() => {
-    revokeAllObjectUrls();
-    if (hash) history.replaceState(null, '', hash);
-    location.reload();
-  });
+/**
+ * The divider between the conversation list and the conversation: dragged (or moved with the arrow
+ * keys) it makes one wider and the other narrower; a double click goes back to the usual width.
+ */
+function Splitter(props: { target: { current: HTMLElement | null }; width: number; onDone: (w: number) => void }) {
+  const max = () => Math.max(MIN_SIDEBAR, Math.min(MAX_SIDEBAR, window.innerWidth - 480));
+  const clamp = (w: number) => Math.round(Math.max(MIN_SIDEBAR, Math.min(max(), w)));
+  const [dragging, setDragging] = useState(false);
+  const set = (w: number) => {
+    const el = props.target.current;
+    if (el) el.style.width = `${w}px`;
+  };
+  return (
+    <div
+      class={`splitter ${dragging ? 'dragging' : ''}`}
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="Resize the conversation list"
+      aria-valuemin={MIN_SIDEBAR}
+      aria-valuemax={max()}
+      aria-valuenow={props.width}
+      tabIndex={0}
+      data-testid="sidebar-splitter"
+      onPointerDown={e => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        const el = e.currentTarget as HTMLElement;
+        el.setPointerCapture(e.pointerId);
+        const startX = e.clientX;
+        const start = props.target.current?.getBoundingClientRect().width ?? props.width;
+        let w = start;
+        setDragging(true);
+        document.body.classList.add('resizing');
+        const move = (ev: PointerEvent) => {
+          w = clamp(start + ev.clientX - startX);
+          set(w);
+        };
+        const up = () => {
+          el.removeEventListener('pointermove', move);
+          el.removeEventListener('pointerup', up);
+          el.removeEventListener('pointercancel', up);
+          document.body.classList.remove('resizing');
+          setDragging(false);
+          props.onDone(w);
+        };
+        el.addEventListener('pointermove', move);
+        el.addEventListener('pointerup', up);
+        el.addEventListener('pointercancel', up);
+      }}
+      onKeyDown={e => {
+        const step = e.shiftKey ? 64 : 16;
+        const next = { ArrowLeft: props.width - step, ArrowRight: props.width + step, Home: MIN_SIDEBAR, End: max() }[e.key];
+        if (next === undefined) return;
+        e.preventDefault();
+        const w = clamp(next);
+        set(w);
+        props.onDone(w);
+      }}
+      onDblClick={() => {
+        const w = clamp(DEFAULT_SIDEBAR);
+        set(w);
+        props.onDone(w);
+      }}
+    />
+  );
 }

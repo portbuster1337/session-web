@@ -38,7 +38,7 @@ type SwarmReq = { method: string; params: Record<string, unknown> };
 
 async function setup() {
   const vault = await Vault.create(new MemoryBackend(), 'pw', { ops: 1, mem: 8 * 1024 * 1024 });
-  const notes: Array<{ title: string; body: string }> = [];
+  const notes: Array<{ title: string; body: string; private?: boolean }> = [];
   const me = await SessionClient.createAccount(vault, offline, randomBytes(32), { displayName: 'Me', restoring: false }, {
     notify: n => notes.push(n),
     isVisible: () => false,
@@ -130,7 +130,8 @@ test('a message from someone new is a message request until accepted; accepting 
   assert.equal(me.canReact(bob.id.sessionId), false, 'no reactions in message requests');
   assert.equal(me.canChangeExpiration(bob.id.sessionId), false, 'no disappearing settings in message requests');
   assert.deepEqual(downloads, [], 'media of a request is not downloaded');
-  assert.deepEqual(notes, [{ title: 'Session', body: 'You have a new message request', convoId: bob.id.sessionId }]);
+  // (with "No Name or Content", the default, a notification must not say which account it is for)
+  assert.deepEqual(notes, [{ title: 'Session', body: 'You have a new message request', convoId: bob.id.sessionId, account: { id: me.sessionId, name: 'Me' }, private: true }]);
 
   await deliver(me, bob.id, visible(bob, ts(), 'are you there?'), clock);
   assert.equal(notes.length, 1, 'only the first message of a request is announced');
@@ -313,11 +314,12 @@ test('notifications follow the "Notification Content" setting', async () => {
   me.updateSettings({ notificationContent: 'none' });
   await deliver(me, bob.id, visible(bob, ts(), 'even more'), clock);
   assert.deepEqual(
-    notes.map(n => [n.title, n.body]),
+    notes.map(n => [n.title, n.body, !!n.private]),
     [
-      ['Bob', 'secret plans'],
-      ['New Message', 'From: Bob'],
-      ['Session', 'New Message'],
+      ['Bob', 'secret plans', false],
+      ['New Message', 'From: Bob', false],
+      // and it must not say which account it is for either
+      ['Session', 'New Message', true],
     ]
   );
   await me.stop();

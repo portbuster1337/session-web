@@ -31,15 +31,11 @@ export function relaysFor(c: RelayChoice): Array<string> {
   }
 }
 
-/** One transport for the page. Each account uses its own relay choice, set before it connects. */
-export const transport = new WispTransport(relaysFor({ relayMode: 'auto', customRelays: [] }));
-
 /** chosen on the welcome screens, for the account about to be created */
 export let pendingRelayChoice: RelayChoice | null = null;
 
 export function choosePendingRelays(c: RelayChoice) {
   pendingRelayChoice = c;
-  transport.setRelays(relaysFor(c));
 }
 
 export function relaySummary(c: RelayChoice): string {

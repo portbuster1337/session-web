@@ -3,7 +3,8 @@ import type { SessionClient } from '../client/client';
 import type { Message, OutgoingFile } from '../client/types';
 import { formatTimerShort } from '../client/types';
 import { prepareFile, type PreparedFile, isImage, isVideo, MAX_ATTACHMENT_BYTES } from '../client/media';
-import { Avatar, Spinner, confirmDialog, toast } from './components';
+import { Avatar, Spinner, anchorOf, confirmDialog, toast, type Anchor } from './components';
+import { EmojiPicker } from './emoji/picker';
 import { useClient } from './hooks';
 import { MessageItem, SystemMessage, Lightbox, type LightboxItem } from './message';
 import { ConversationSettings, ForwardDialog } from './dialogs';
@@ -11,7 +12,7 @@ import { acceptRequest, showDeclineDialog, showUnblockDialog } from './actions';
 import { previewText } from './systemText';
 import { t, tStripped } from './strings';
 import { formatBytes, formatDay, isGroup } from './util';
-import { ArrowLeft, EllipsisVertical, FileText, Mic, Paperclip, SendHorizontal, Timer, Trash2, X } from './icons';
+import { ArrowLeft, EllipsisVertical, FileText, Mic, Paperclip, SendHorizontal, Smile, Timer, Trash2, X } from './icons';
 
 export function ConversationView(props: { client: SessionClient; convoId: string; onBack: () => void; onClosed: () => void }) {
   const { client, convoId } = props;
@@ -302,6 +303,7 @@ function Composer(props: {
   const [recording, setRecording] = useState<{ rec: MediaRecorder; started: number; chunks: Array<Blob>; stream: MediaStream } | null>(null);
   const [recTime, setRecTime] = useState(0);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const [emojiAt, setEmojiAt] = useState<Anchor | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const typingTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const disabled = props.blocked;
@@ -533,6 +535,40 @@ function Composer(props: {
                 <button class="composer-blocked-overlay" aria-label="Unblock" onClick={() => showUnblockDialog(client, convoId)} />
               )}
             </div>
+            <button
+              class="icon-btn"
+              aria-label="Emoji"
+              title="Emoji"
+              disabled={disabled}
+              data-testid="emoji-button"
+              onClick={e => setEmojiAt(emojiAt ? null : anchorOf(e.currentTarget as Element))}
+            >
+              <Smile size={22} />
+            </button>
+            {emojiAt && (
+              <EmojiPicker
+                anchor={emojiAt}
+                recent={client.settings.recentEmojis}
+                skinTone={client.settings.emojiSkinTone}
+                onSkinTone={t => client.updateSettings({ emojiSkinTone: t })}
+                onClose={() => setEmojiAt(null)}
+                onPick={emoji => {
+                  // where the cursor was (a text field keeps its selection while it does not have the focus)
+                  const el = inputRef.current;
+                  const start = el?.selectionStart ?? text.length;
+                  const end = el?.selectionEnd ?? text.length;
+                  const v = text.slice(0, start) + emoji + text.slice(end);
+                  if (v.length > 2000) return;
+                  setText(v);
+                  client.setDraft(convoId, v);
+                  client.usedEmoji(emoji);
+                  requestAnimationFrame(() => {
+                    el?.focus();
+                    el?.setSelectionRange(start + emoji.length, start + emoji.length);
+                  });
+                }}
+              />
+            )}
             {text.length > 1800 && <span class={`counter ${text.length > 2000 ? 'over' : ''}`}>{2000 - text.length}</span>}
             {text.trim() || files.length ? (
               <button class="send-btn" aria-label="Send" data-testid="send" disabled={disabled || preparing > 0} onClick={() => void send()}>

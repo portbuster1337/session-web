@@ -4,23 +4,12 @@ import './styles.css';
 import { sodiumReady } from '../core/sodium';
 import { Vault } from '../core/vault';
 import { IdbBackend } from '../client/idb';
-import type { SessionClient } from '../client/client';
 import { Welcome, Unlock } from './onboarding';
-import { App, lockAndReload } from './app';
+import { Shell } from './app';
 import { Spinner } from './components';
 import { applySystemTheme, onSystemThemeChange } from './theme';
-import { relaysFor, transport } from './relays';
 
-type Stage =
-  | { kind: 'boot' }
-  | { kind: 'error'; message: string }
-  | { kind: 'welcome' }
-  | { kind: 'add' }
-  | { kind: 'unlock' }
-  | { kind: 'app'; client: SessionClient };
-
-/** set by "Add Account" in the app, which locks the account and reloads */
-const ADD_ACCOUNT_HASH = '#add-account';
+type Stage = { kind: 'boot' } | { kind: 'error'; message: string } | { kind: 'welcome' } | { kind: 'add' } | { kind: 'unlock' } | { kind: 'app' };
 
 applySystemTheme();
 
@@ -34,9 +23,7 @@ function Root() {
         if (!('indexedDB' in window)) throw new Error('This browser does not support IndexedDB.');
         await sodiumReady();
         const exists = await Vault.exists(new IdbBackend());
-        const adding = location.hash === ADD_ACCOUNT_HASH;
-        if (adding) history.replaceState(null, '', location.pathname + location.search);
-        setStage(!exists ? { kind: 'welcome' } : adding ? { kind: 'add' } : { kind: 'unlock' });
+        setStage(exists ? { kind: 'unlock' } : { kind: 'welcome' });
       } catch (e) {
         setStage({ kind: 'error', message: (e as Error).message });
       }
@@ -46,16 +33,8 @@ function Root() {
   // until an account is open, the screens follow the system's light or dark mode
   useEffect(() => (stage.kind === 'app' ? undefined : onSystemThemeChange(applySystemTheme)), [stage.kind]);
 
-  const ready = (client: SessionClient) => {
-    // the account's own choice of relay, before it connects
-    transport.setRelays(relaysFor(client.settings));
-    transport.onStatus = () => client.emit();
-    client.start();
-    setStage({ kind: 'app', client });
-    const lock = () => lockAndReload(client);
-    window.addEventListener('pagehide', () => void client.flush());
-    (window as unknown as { __lock?: () => void }).__lock = lock;
-  };
+  // the account is open in the session (ui/session.ts), connected through its own choice of relays
+  const ready = () => setStage({ kind: 'app' });
 
   switch (stage.kind) {
     case 'boot':
@@ -89,7 +68,7 @@ function Root() {
         />
       );
     case 'app':
-      return <App client={stage.client} onLock={() => lockAndReload(stage.client)} onAddAccount={() => lockAndReload(stage.client, ADD_ACCOUNT_HASH)} />;
+      return <Shell />;
   }
 }
 

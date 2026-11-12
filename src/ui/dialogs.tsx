@@ -37,9 +37,9 @@ import {
 } from './icons';
 import { copyText, isGroup } from './util';
 import { requestNotificationPermission } from './platform';
-import { removeAccountFromBrowser } from '../client/accounts';
 import { AppearanceTab } from './appearance';
-import { RelaySettings, transport } from './relays';
+import { RelaySettings } from './relays';
+import { session } from './session';
 import { DuressSection } from './security';
 
 // ------------------------------------------------------------------------------------ new chat
@@ -704,17 +704,7 @@ export function SettingsDialog(props: {
           <button onClick={() => props.onOpen(client.sessionId)}>
             <StickyNote size={18} /> Note to Self
           </button>
-          <button
-            data-testid="add-account-settings-menu-item"
-            onClick={() =>
-              confirmDialog({
-                title: 'Add Account',
-                text: 'Session Web locks this account first. The new account gets its own app password: to switch between your accounts, lock Session Web and unlock it with the password of the other one.',
-                confirm: 'Continue',
-                onConfirm: props.onAddAccount,
-              })
-            }
-          >
+          <button data-testid="add-account-settings-menu-item" onClick={props.onAddAccount}>
             <UserPlus size={18} /> Add Account
           </button>
           <button class="lock" onClick={props.onLock}>
@@ -943,9 +933,24 @@ function SecurityTab(props: { client: SessionClient; onLock: () => void }) {
           <Lock size={16} /> Lock now
         </button>
         <p class="muted small">
-          Every account in this browser has its own app password. To switch to another one, lock Session Web and unlock it with that account's password
-          (Settings → Add Account adds one).
+          Every account in this browser has its own app password. Your accounts are listed on the left: the first time you open one, it asks for its app
+          password; then it stays open, receiving messages, until you lock Session Web. Locking locks all of them.
         </p>
+      </section>
+      <section class="settings-section" data-testid="account-list-setting">
+        <h3 class="with-icon">
+          <Users size={18} /> Account list
+        </h3>
+        <Toggle
+          label="List this account with my other accounts"
+          hint={
+            client.settings.listWithOtherAccounts
+              ? 'Your accounts that are open together list each other in the sidebar, also while they are locked. The list is kept encrypted in each account.'
+              : 'This account is kept separate: it is not listed in your other accounts, and lists none of them. Someone who can open another account does not see that this one exists.'
+          }
+          checked={client.settings.listWithOtherAccounts}
+          onChange={v => client.updateSettings({ listWithOtherAccounts: v })}
+        />
       </section>
       <DuressSection client={client} />
       <section class="settings-section" data-testid="blocked-contacts">
@@ -1027,8 +1032,9 @@ function SecurityTab(props: { client: SessionClient; onLock: () => void }) {
           danger
           onClose={() => setConfirmWipe(false)}
           onConfirm={async () => {
-            await removeAccountFromBrowser(client).catch(e => toast((e as Error).message, 'error'));
-            location.reload();
+            await session.removeFromBrowser(client).catch(e => toast((e as Error).message, 'error'));
+            // another account that is open is shown; with none, the start screen
+            if (!session.active) location.reload();
           }}
         />
       )}
@@ -1041,7 +1047,7 @@ function NetworkTab(props: { client: SessionClient }) {
   const paths = client.net.getPathsForDisplay();
   const labels = ['Guard', 'Relay', 'Exit'];
   const stats = useMemo(() => client.net.stats, [client.version]);
-  const relay = transport.status;
+  const relay = session.transportOf(client)?.status ?? { relay: null, state: 'idle' as const };
   return (
     <div>
       <section class="settings-section">

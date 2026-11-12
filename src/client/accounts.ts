@@ -8,6 +8,9 @@
 //    nothing shows afterwards that a duress password existed or was used.
 //  - "decoy": opens a separate space with its own, real Session account and made-up chats, which are
 //    stored exactly like real ones and never sent. The decoy does not know about the real account.
+//
+// The account sidebar lists the accounts that have been open together (client/session.ts). Each
+// account keeps that list in its own space, encrypted like everything else.
 import { generateMnemonic, seedFromMnemonic } from '../core/mnemonic';
 import { randomBytes, toHex } from '../core/bytes';
 import { TransportError, type Transport } from '../core/net/types';
@@ -52,11 +55,14 @@ export async function openAccount(vault: Vault, transport: Transport, hooks: Cli
   return client;
 }
 
-async function duressWipe(client: SessionClient) {
+/** What a duress "delete chats" password does before the account opens. */
+export async function duressWipe(client: SessionClient) {
   await client.wipeAllChats();
   const own = client.vault.slot;
   for (const e of await listDuress(client)) if (e.slotId !== own) await removeEntryData(client, e);
   await client.vault.delete(DURESS_KEY);
+  // nor which other accounts there are
+  await deleteAccountList(client);
   await client.vault.convertToAccount();
 }
 
@@ -165,9 +171,54 @@ export async function syncDecoySettings(client: SessionClient, patch: Partial<Se
 export async function removeAccountFromBrowser(client: SessionClient): Promise<void> {
   await client.stop();
   for (const e of await listDuress(client)) await removeEntryData(client, e);
+  await deleteAccountList(client);
   const vault = client.vault;
   await vault.deleteMany([...client.recordKeys(), DURESS_KEY]);
   await vault.removeOwnPassword();
   client.discard();
   await vault.destroyIfEmpty();
+}
+
+// ------------------------------------------------------------------------------- the account list
+
+/**
+ * An account listed in the sidebar of another one. An account lists only those that were open
+ * together with it, never what another account lists, so a list does not tell about accounts it
+ * was never open with (a decoy cannot learn about its real account through a third one).
+ */
+export type ListedAccount = {
+  id: string;
+  name: string;
+  /** when the account was created: the order of the sidebar */
+  createdAt: number;
+  /** when this entry was written */
+  updatedAt: number;
+  /** its profile picture (the file server URL), when it has one */
+  avatar?: string;
+};
+
+export type AccountList = {
+  accounts: Array<ListedAccount>;
+  /** whose profile pictures are copied here (Account ID -> picture URL), to show them while locked */
+  avatars: Record<string, string>;
+};
+
+const LIST_KEY = 'accounts';
+export const listedAvatarKey = (id: string) => `accounts-avatar:${id}`;
+
+export async function readAccountList(client: SessionClient): Promise<AccountList> {
+  const l = await client.vault.getJSON<Partial<AccountList>>(LIST_KEY);
+  return { accounts: l?.accounts ?? [], avatars: l?.avatars ?? {} };
+}
+
+export async function writeAccountList(client: SessionClient, list: AccountList): Promise<void> {
+  if (list.accounts.length) await client.vault.putJSON(LIST_KEY, list);
+  else await client.vault.delete(LIST_KEY);
+}
+
+/** Forgets the list and the copied profile pictures. */
+export async function deleteAccountList(client: SessionClient): Promise<void> {
+  const l = await readAccountList(client);
+  for (const id of new Set([...Object.keys(l.avatars), ...l.accounts.map(a => a.id)])) await client.vault.delete(listedAvatarKey(id));
+  await client.vault.delete(LIST_KEY);
 }

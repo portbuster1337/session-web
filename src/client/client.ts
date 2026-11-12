@@ -75,6 +75,7 @@ import * as M from './messages';
 import { GroupManager, type GroupState } from './groups';
 import { isGroupId } from '../core/groups';
 import {
+  DEFAULT_RECENT_REACTIONS,
   DEFAULT_SETTINGS,
   type AccountRecord,
   type Attachment,
@@ -88,7 +89,8 @@ import {
 
 export type ClientHooks = {
   log?: NetLog;
-  notify?: (n: { title: string; body: string; convoId: string }) => void;
+  /** `account`: whose notification it is; `private`: it must not say more than it does (no names) */
+  notify?: (n: { title: string; body: string; convoId: string; account: { id: string; name: string }; private?: boolean }) => void;
   isVisible?: () => boolean;
 };
 
@@ -1536,23 +1538,26 @@ export class SessionClient {
 
   private maybeNotify(c: Conversation, msg: Message) {
     if (this.restoring || !this.settings.notifications || !this.hooks.notify) return;
+    const account = { id: this.sessionId, name: this.account.displayName };
     if (this.hooks.isVisible?.() && this.openConvo === c.id) return;
     if (!c.approved && !isGroupId(c.id)) {
       // session-desktop: only the first message request is announced, without saying who sent it
       const requests = this.requestList();
       const first = (this.messages.get(c.id) ?? []).filter(x => !x.outgoing && x.kind === 'visible').length === 1;
-      if (requests.length === 1 && requests[0].id === c.id && first) this.hooks.notify({ title: 'Session', body: 'You have a new message request', convoId: c.id });
+      if (requests.length === 1 && requests[0].id === c.id && first) {
+        this.hooks.notify({ title: 'Session', body: 'You have a new message request', convoId: c.id, account, private: this.settings.notificationContent === 'none' });
+      }
       return;
     }
     // session-desktop util/notifications.ts: "Name and Content", "Name Only", "No Name or Content"
     const level = this.settings.notificationContent;
     const name = this.displayName(c.id);
-    if (level === 'none') return this.hooks.notify({ title: 'Session', body: 'New Message', convoId: c.id });
-    if (level === 'name') return this.hooks.notify({ title: 'New Message', body: `From: ${name}`, convoId: c.id });
+    if (level === 'none') return this.hooks.notify({ title: 'Session', body: 'New Message', convoId: c.id, account, private: true });
+    if (level === 'name') return this.hooks.notify({ title: 'New Message', body: `From: ${name}`, convoId: c.id, account });
     const a = msg.attachments[0];
     let text = (msg.body && markdownToPlain(msg.body)) || (a ? (a.flags === 1 ? 'Voice message' : a.contentType.startsWith('image/') ? 'Image' : a.contentType.startsWith('video/') ? 'Video' : a.contentType.startsWith('audio/') ? 'Audio' : 'Attachment') : '');
     if (isGroupId(c.id)) text = `${this.authorName(msg.author)}: ${text}`;
-    this.hooks.notify({ title: name, body: text, convoId: c.id });
+    this.hooks.notify({ title: name, body: text, convoId: c.id, account });
   }
 
   /** set by the UI: the conversation currently on screen */
@@ -2174,6 +2179,7 @@ export class SessionClient {
     if (!msg) return;
     if (!this.canReact(msg.convoId)) throw new Error('Accept the message request to react to messages');
     const mine = (msg.reactions?.[emoji] ?? []).includes(this.sessionId);
+    if (!mine) this.usedEmoji(emoji, true);
     const sentAt = await this.networkNow();
     const reaction = { id: msg.sentAt, author: msg.author, emoji, remove: mine };
     this.applyReaction(msg.convoId, this.sessionId, {
@@ -2195,6 +2201,17 @@ export class SessionClient {
     }
     const sync = M.visibleMessage({ sentAt, reaction, profile: null, syncTarget: msg.convoId, expiration });
     await this.storeTo(this.sessionId, encodeFor1o1(sync, this.id, sentAt, this.sessionId), TTL.CONTENT).catch(() => undefined);
+  }
+
+  /**
+   * An emoji was used: it goes first in the emoji picker, and for a reaction also in the reactions
+   * offered first (session-desktop updateRecentReactions: the last 6).
+   */
+  usedEmoji(emoji: string, reaction = false) {
+    const recent = (list: Array<string>, limit: number) => [emoji, ...list.filter(x => x !== emoji)].slice(0, limit);
+    const patch: Partial<Settings> = { recentEmojis: recent(this.settings.recentEmojis, 36) };
+    if (reaction) patch.recentReactions = recent(this.settings.recentReactions, DEFAULT_RECENT_REACTIONS.length);
+    this.updateSettings(patch);
   }
 
   /** Which disappearing modes a conversation supports (same rules as session-desktop). */
