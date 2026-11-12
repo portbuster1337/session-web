@@ -29,6 +29,7 @@ import {
   Mic,
   Music,
   PhoneMissed,
+  Play,
   RefreshCw,
   Reply,
   ShieldCheck,
@@ -44,10 +45,15 @@ import { useAttachmentUrl, useNow } from './hooks';
 import { copyText, downloadBlob, extensionFor, formatBytes, formatClock, formatDuration, formatRemaining, isGroup, snippetFor } from './util';
 import { MessageText } from './markdown';
 import { EmojiPicker, ReactionBar } from './emoji/picker';
+import { ViewableAvatar } from './viewer';
+import { mosaic } from './layout';
 
-export type LightboxItem = { message: Message; attachment: Attachment };
+/** a photo the browser can show, or a video: in a message's mosaic and the full-screen viewer (not voice messages) */
+export function isVisualMedia(a: Attachment): boolean {
+  return a.flags !== 1 && ((isImage(a.contentType) && canDisplayImage(a.contentType)) || isVideo(a.contentType));
+}
 
-async function saveAttachment(client: SessionClient, msg: Message, a: Attachment) {
+export async function saveAttachment(client: SessionClient, msg: Message, a: Attachment) {
   const data = await client.getAttachmentBytes(a.id);
   if (!data) {
     toast('Download the attachment first', 'error');
@@ -57,11 +63,16 @@ async function saveAttachment(client: SessionClient, msg: Message, a: Attachment
   client.notifyMediaSaved(msg.id);
 }
 
-function AttachmentView(props: { client: SessionClient; message: Message; att: Attachment; single: boolean; onOpen: () => void }) {
+function AttachmentView(props: { client: SessionClient; message: Message; att: Attachment; single: boolean; onOpen: () => void; tile?: boolean }) {
   const { client, message, att } = props;
   const url = useAttachmentUrl(client, att);
   const ct = att.contentType;
-  const ready = att.state === 'ready' && att.local;
+  const ready = att.local;
+  const uploading = att.state === 'uploading' ? (
+    <span class="upload-badge" title="Uploading…" aria-label="Uploading">
+      <Spinner small />
+    </span>
+  ) : null;
   const voice = att.flags === 1;
   const ratio = att.width && att.height ? Math.min(Math.max(att.height / att.width, 0.3), 2) : 0.75;
   const [playFailed, setPlayFailed] = useState(false);
@@ -81,7 +92,7 @@ function AttachmentView(props: { client: SessionClient; message: Message; att: A
     return (
       <button
         class={`att-placeholder ${isImage(ct) || isVideo(ct) ? 'media' : ''}`}
-        style={isImage(ct) || isVideo(ct) ? { aspectRatio: `${1 / ratio}` } : undefined}
+        style={(isImage(ct) || isVideo(ct)) && !props.tile ? { aspectRatio: `${1 / ratio}` } : undefined}
         disabled={!canTap}
         onClick={() => canTap && void client.downloadAttachment(message.id, att.id)}
       >
@@ -112,7 +123,27 @@ function AttachmentView(props: { client: SessionClient; message: Message; att: A
   if (isImage(ct) && canDisplayImage(ct) && url) {
     return (
       <button class={`att-image ${props.single ? 'single' : ''}`} onClick={props.onOpen} aria-label="Open image">
-        <img src={url} alt={att.fileName ?? 'Photo'} loading="lazy" style={att.width && att.height ? { aspectRatio: `${att.width} / ${att.height}` } : undefined} />
+        <img src={url} alt={att.fileName ?? 'Photo'} loading="lazy" style={att.width && att.height && !props.tile ? { aspectRatio: `${att.width} / ${att.height}` } : undefined} />
+        {uploading}
+      </button>
+    );
+  }
+  if (isVideo(ct) && url && props.tile) {
+    // (one of several: its first frame, which opens it full screen)
+    return (
+      <button class="att-image att-tile-video" onClick={props.onOpen} aria-label="Play video">
+        {playFailed ? (
+          <span class="att-icon">
+            <Film size={26} />
+          </span>
+        ) : (
+          <video src={url} muted preload="metadata" playsInline onError={() => setPlayFailed(true)} />
+        )}
+        <span class="play-badge" aria-hidden="true">
+          <Play size={22} />
+        </span>
+        {att.durationMs ? <span class="duration-badge">{formatDuration(att.durationMs)}</span> : null}
+        {uploading}
       </button>
     );
   }
@@ -289,7 +320,8 @@ export function MessageItem(props: {
   const quoted = m.quote ? client.getMessages(m.convoId).find(x => x.sentAt === m.quote!.id && x.author === m.quote!.author) : undefined;
   // attachments of 1:1 chats only download once that chat is trusted ("Auto Download")
   const untrusted = !m.outgoing && m.attachments.some(a => !a.local) && !client.isTrustedForDownload(m.convoId);
-  const visualMedia = untrusted ? [] : m.attachments.filter(a => (isImage(a.contentType) || isVideo(a.contentType)) && a.flags !== 1);
+  const visualMedia = untrusted ? [] : m.attachments.filter(isVisualMedia);
+  const spans = mosaic(visualMedia.length);
   const others = untrusted ? [] : m.attachments.filter(a => !visualMedia.includes(a));
   // no reactions in message requests (session-desktop hasReactions)
   const canReact = client.canReact(m.convoId) && !m.deleted;
@@ -388,7 +420,7 @@ export function MessageItem(props: {
   const reactions = Object.entries(m.reactions ?? {}).filter(([, who]) => who.length);
   return (
     <div class={rowClass} data-testid="message" onContextMenu={onContextMenu}>
-      {group && !m.outgoing && <div class="msg-avatar">{!props.grouped && <Avatar client={client} id={m.author} size={30} name={client.authorName(m.author)} />}</div>}
+      {group && !m.outgoing && <div class="msg-avatar">{!props.grouped && <ViewableAvatar client={client} id={m.author} size={30} name={client.authorName(m.author)} />}</div>}
       <div class="msg-col">
         {props.showAuthor && !props.grouped && (
           <div class="msg-author">
@@ -409,15 +441,11 @@ export function MessageItem(props: {
             </div>
           )}
           {visualMedia.length > 0 && (
-            <div class={`media-grid n${Math.min(visualMedia.length, 4)}`}>
-              {visualMedia.slice(0, 4).map((a, i) => (
-                <div class="media-cell" key={a.id}>
-                  <AttachmentView client={client} message={m} att={a} single={visualMedia.length === 1} onOpen={() => props.onOpenMedia(a.id)} />
-                  {i === 3 && visualMedia.length > 4 && (
-                    <button class="more-overlay" onClick={() => props.onOpenMedia(a.id)}>
-                      +{visualMedia.length - 4}
-                    </button>
-                  )}
+            // every photo and video of the message (rows of one, two or three)
+            <div class={`media-grid ${visualMedia.length > 1 ? 'mosaic' : ''}`} data-testid="media-grid">
+              {visualMedia.map((a, i) => (
+                <div class={`media-cell s${spans[i]}`} key={a.id} style={visualMedia.length > 1 ? { gridColumn: `span ${spans[i]}` } : undefined}>
+                  <AttachmentView client={client} message={m} att={a} single={visualMedia.length === 1} tile={visualMedia.length > 1} onOpen={() => props.onOpenMedia(a.id)} />
                 </div>
               ))}
             </div>
@@ -547,58 +575,6 @@ export function SystemMessage(props: { client: SessionClient; message: Message }
       )}
       {confirmDel && (
         <Confirm title="Delete Message" text={t('deleteMessageConfirm')} confirm="Delete" danger onClose={() => setConfirmDel(false)} onConfirm={() => client.deleteForMe(m.id)} />
-      )}
-    </div>
-  );
-}
-
-export function Lightbox(props: { client: SessionClient; items: Array<LightboxItem>; index: number; onClose: () => void }) {
-  const [i, setI] = useState(props.index);
-  const item = props.items[i];
-  const url = useAttachmentUrl(props.client, item?.attachment);
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') props.onClose();
-      if (e.key === 'ArrowLeft') setI(x => Math.max(0, x - 1));
-      if (e.key === 'ArrowRight') setI(x => Math.min(props.items.length - 1, x + 1));
-    };
-    document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
-  }, []);
-  if (!item) return null;
-  const a = item.attachment;
-  return (
-    <div class="lightbox" onMouseDown={e => e.target === e.currentTarget && props.onClose()} role="dialog" aria-label="Media viewer">
-      <div class="lb-top">
-        <span>
-          {props.client.authorName(item.message.author)} · {new Date(item.message.sentAt).toLocaleString()}
-        </span>
-        <span class="grow" />
-        <button class="icon-btn" aria-label="Save" title="Save" onClick={() => void saveAttachment(props.client, item.message, a)}>
-          <Download size={20} />
-        </button>
-        <button class="icon-btn" aria-label="Close" onClick={props.onClose}>
-          <X size={22} />
-        </button>
-      </div>
-      <div class="lb-content">
-        {!url ? (
-          a.state === 'ready' ? <Spinner /> : <button class="btn primary" onClick={() => void props.client.downloadAttachment(item.message.id, a.id)}>Download</button>
-        ) : isVideo(a.contentType) ? (
-          <video src={url} controls autoPlay playsInline />
-        ) : (
-          <img src={url} alt="" />
-        )}
-      </div>
-      {i > 0 && (
-        <button class="lb-nav prev" aria-label="Previous" onClick={() => setI(i - 1)}>
-          <ChevronLeft size={32} />
-        </button>
-      )}
-      {i < props.items.length - 1 && (
-        <button class="lb-nav next" aria-label="Next" onClick={() => setI(i + 1)}>
-          <ChevronRight size={32} />
-        </button>
       )}
     </div>
   );

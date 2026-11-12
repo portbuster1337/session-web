@@ -39,6 +39,7 @@ import { copyText, isGroup } from './util';
 import { requestNotificationPermission } from './platform';
 import { AppearanceTab } from './appearance';
 import { RelaySettings } from './relays';
+import { ViewableAvatar } from './viewer';
 import { session } from './session';
 import { DuressSection } from './security';
 
@@ -505,7 +506,7 @@ function GroupSettings(props: { client: SessionClient; groupId: string }) {
             const memberName = me ? 'You' : client.authorName(m.sessionId);
             return (
               <div class="member-row" key={m.sessionId} data-testid="member-row">
-                <Avatar client={client} id={m.sessionId} size={34} name={me ? client.account.displayName : m.name ?? client.authorName(m.sessionId)} />
+                <ViewableAvatar client={client} id={m.sessionId} size={34} name={me ? client.account.displayName : m.name ?? client.authorName(m.sessionId)} />
                 <span class="grow member-text">
                   <span>
                     {memberName}
@@ -623,7 +624,7 @@ export function ConversationSettings(props: { client: SessionClient; convoId: st
   return (
     <Modal title="Conversation Settings" onClose={props.onClose} wide class="side">
       <div class="profile-head">
-        <Avatar client={client} id={convoId} size={72} name={name} />
+        <ViewableAvatar client={client} id={convoId} size={72} name={name} />
         <div class="name with-icon" data-testid="settings-name">
           {name}
           {canNickname && (
@@ -732,7 +733,7 @@ function ProfileTab(props: { client: SessionClient }) {
   return (
     <div>
       <div class="profile-head">
-        <Avatar client={client} id={client.sessionId} size={96} name={client.account.displayName} />
+        <ViewableAvatar client={client} id={client.sessionId} size={96} name={client.account.displayName} />
         <div class="row">
           <label class="btn ghost small with-icon">
             <Camera size={16} /> {busy ? 'Uploading…' : 'Change picture'}
@@ -960,7 +961,7 @@ function SecurityTab(props: { client: SessionClient; onLock: () => void }) {
         {blocked.length === 0 && <p class="muted small">{t('blockBlockedNone')}</p>}
         {blocked.map(c => (
           <div class="member-row" key={c.id}>
-            <Avatar client={client} id={c.id} size={30} />
+            <ViewableAvatar client={client} id={c.id} size={30} />
             <span class="grow">{client.displayName(c.id)}</span>
             <button class="btn ghost small" onClick={() => showUnblockDialog(client, c.id)}>
               Unblock

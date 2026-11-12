@@ -455,6 +455,73 @@ test(
       assert.ok(v.t > 0);
     });
 
+    await step('a message with several photos and videos: all of them shown; the viewer fits the screen and reaches every one', async () => {
+      const files = ['photo.jpg', 'clip.mp4', 'photo.jpg', 'photo.jpg', 'clip.mp4'].map(f => path.join(FIXTURES, f));
+      const sentBefore = await alice.locator('.msg-row.out').count();
+      await alice.getByTestId('file-input').setInputFiles(files);
+      await alice.waitForFunction(n => document.querySelectorAll('.pending-file').length === n, files.length);
+      await alice.getByTestId('composer').fill('five at once');
+      await alice.getByTestId('send').click();
+      await alice.locator('.msg-row.out').nth(sentBefore).locator('.status.sent, .status.read').waitFor({ timeout: NET });
+      const atBob = message(bob, 'five at once');
+      await atBob.waitFor({ timeout: NET });
+      const cells = atBob.locator('.media-cell');
+      assert.equal(await cells.count(), 5, 'all of them (not four and "+1")');
+      await atBob.locator('.media-cell img').nth(2).waitFor({ timeout: NET });
+      await atBob.locator('.media-cell video').nth(1).waitFor({ timeout: NET });
+
+      // as large as fits on the screen (smaller or larger), proportions kept
+      const fits = (testId: string) =>
+        bob.waitForFunction(id => {
+          const stage = document.querySelector(`[data-testid=${id}] [data-testid=viewer-stage]`);
+          const m = stage?.querySelector('img, video');
+          if (!stage || !m) return false;
+          const a = stage.getBoundingClientRect();
+          const b = m.getBoundingClientRect();
+          return b.width > 0 && (Math.abs(a.width - b.width) < 2 || Math.abs(a.height - b.height) < 2) && b.width <= a.width + 1 && b.height <= a.height + 1;
+        }, testId);
+      const at = async () => (await bob.getByTestId('viewer-count').innerText()).split('/').map(x => Number(x.trim()));
+      // the fourth (a photo); the next one is a video
+      await cells.nth(3).locator('button').click();
+      const viewer = bob.getByTestId('media-viewer');
+      await viewer.waitFor();
+      await fits('media-viewer');
+      const [k, n] = await at();
+      assert.ok(n >= 5 && k >= 4, `${k} / ${n}`);
+      assert.equal(await viewer.locator('.viewer-caption').innerText(), 'five at once');
+      await bob.keyboard.press('ArrowRight');
+      assert.deepEqual(await at(), [k + 1, n]);
+      await viewer.locator('[data-testid=viewer-stage] video').waitFor();
+      await fits('media-viewer');
+      await bob.getByTestId('viewer-prev').click();
+      assert.deepEqual(await at(), [k, n]);
+      assert.equal(await bob.getByTestId('viewer-thumbs').locator('button').count(), n, 'a thumbnail of each');
+      await bob.getByTestId('viewer-thumbs').locator('button').first().click();
+      assert.deepEqual(await at(), [1, n]);
+      await bob.keyboard.press('End');
+      assert.deepEqual(await at(), [n, n]);
+      await fits('media-viewer');
+      await bob.keyboard.press('Escape');
+      await viewer.waitFor({ state: 'detached' });
+    });
+
+    await step("profile pictures: clicking one shows it full screen, fitted to it", async () => {
+      await bob.locator('.convo-header [data-testid=view-avatar]').click();
+      const pv = bob.getByTestId('picture-viewer');
+      await pv.waitFor();
+      await bob.waitForFunction(() => {
+        const stage = document.querySelector('[data-testid=picture-viewer] [data-testid=viewer-stage]');
+        const img = stage?.querySelector('img');
+        if (!stage || !img || !img.complete || !img.naturalWidth) return false;
+        const a = stage.getBoundingClientRect();
+        const b = img.getBoundingClientRect();
+        return Math.abs(a.width - b.width) < 2 || Math.abs(a.height - b.height) < 2;
+      });
+      assert.equal(await pv.locator('.viewer-name').innerText(), 'Alice Web');
+      await bob.keyboard.press('Escape');
+      await pv.waitFor({ state: 'detached' });
+    });
+
     await step('disappearing messages: alice sets "Disappear After Send: 1 day", bob gets the setting', async () => {
       await alice.getByRole('button', { name: 'Conversation settings' }).click();
       await alice.getByLabel('Disappear After Send').check();

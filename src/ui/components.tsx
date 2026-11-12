@@ -53,27 +53,37 @@ export function Portal(props: { children: ComponentChildren }) {
 const modalStack: Array<number> = [];
 let modalSeq = 0;
 
-export function Modal(props: { title?: string; onClose: () => void; children: ComponentChildren; wide?: boolean; class?: string }) {
-  const ref = useRef<HTMLDivElement>(null);
-  const close = useRef(props.onClose);
-  close.current = props.onClose;
-  // (layout effect: Escape works as soon as the dialog is shown)
+/**
+ * Escape closes this (a dialog or a full-screen viewer) when it is the top-most one. `onKey` gets
+ * the other keys while it is. (A layout effect: it works as soon as it is shown.)
+ */
+export function useTopmost(onClose: () => void, onKey?: (e: KeyboardEvent) => void) {
+  const handlers = useRef({ onClose, onKey });
+  handlers.current = { onClose, onKey };
   useLayoutEffect(() => {
     const id = ++modalSeq;
     modalStack.push(id);
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && modalStack[modalStack.length - 1] === id) {
+    const key = (e: KeyboardEvent) => {
+      if (modalStack[modalStack.length - 1] !== id) return;
+      if (e.key === 'Escape') {
         e.stopPropagation();
-        close.current();
-      }
+        handlers.current.onClose();
+      } else handlers.current.onKey?.(e);
     };
-    document.addEventListener('keydown', onKey);
-    ref.current?.querySelector<HTMLElement>('input, textarea, button.btn, button')?.focus();
+    document.addEventListener('keydown', key);
     return () => {
-      document.removeEventListener('keydown', onKey);
+      document.removeEventListener('keydown', key);
       const i = modalStack.indexOf(id);
       if (i >= 0) modalStack.splice(i, 1);
     };
+  }, []);
+}
+
+export function Modal(props: { title?: string; onClose: () => void; children: ComponentChildren; wide?: boolean; class?: string }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useTopmost(props.onClose);
+  useLayoutEffect(() => {
+    ref.current?.querySelector<HTMLElement>('input, textarea, button.btn, button')?.focus();
   }, []);
   return (
     <Portal>

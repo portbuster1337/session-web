@@ -76,7 +76,8 @@ export function useCachedUrl(key: string | null, load: () => Promise<Uint8Array 
 }
 
 export function useAttachmentUrl(client: SessionClient, att: Attachment | null | undefined): string | null {
-  const ready = !!att && att.local && att.state === 'ready';
+  // (stored here: received and downloaded, or sent from here, also while it is still uploading)
+  const ready = !!att && att.local;
   return useCachedUrl(ready ? `att:${att!.id}` : null, () => client.getAttachmentBytes(att!.id), att ? playbackMime(att.contentType) : '');
 }
 

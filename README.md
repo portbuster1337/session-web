@@ -66,6 +66,14 @@ checked byte for byte against libsession.
   emojis, loaded from this site the first time it opens): search, categories, frequently used,
   skin tones. Reactions offer your 6 most recent ones and **+** for all the others; the composer
   has an emoji button. Emojis the system cannot draw are left out.
+- **Photos and videos** (`src/ui/viewer.tsx`): a message shows all of its photos and videos, in
+  rows of one, two or three (Session Desktop shows three and "+N"). Clicking one opens it full
+  screen, fitted to the screen (made smaller or larger); a double click zooms in and dragging
+  moves it. Every photo and video of the conversation can be reached: the arrow buttons or keys
+  (Home/End), swiping on a touch screen, or the thumbnails at the bottom (decrypted only once
+  they scroll into view); the caption is shown too. Profile pictures open full screen the same way
+  when clicked: in the conversation header, next to group messages, in the members list and the
+  settings.
 - **Resizable panes**: drag the divider between the conversation list and the conversation (or
   focus it and use the arrow keys; a double click resets it). The width is kept, encrypted with
   the settings of the open accounts (the same for all of them, so switching does not jump).

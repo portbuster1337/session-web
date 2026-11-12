@@ -6,7 +6,8 @@ import { prepareFile, type PreparedFile, isImage, isVideo, MAX_ATTACHMENT_BYTES 
 import { Avatar, Spinner, anchorOf, confirmDialog, toast, type Anchor } from './components';
 import { EmojiPicker } from './emoji/picker';
 import { useClient } from './hooks';
-import { MessageItem, SystemMessage, Lightbox, type LightboxItem } from './message';
+import { MessageItem, SystemMessage, isVisualMedia, saveAttachment } from './message';
+import { Lightbox, ViewableAvatar, type LightboxItem } from './viewer';
 import { ConversationSettings, ForwardDialog } from './dialogs';
 import { acceptRequest, showDeclineDialog, showUnblockDialog } from './actions';
 import { previewText } from './systemText';
@@ -66,9 +67,15 @@ export function ConversationView(props: { client: SessionClient; convoId: string
   const canWrite = !(gInfo && (gInfo.kicked || gInfo.destroyed));
   const canAttach = client.canSendAttachments(convoId);
 
+  // every photo and video of the conversation, in order (also those still downloading), except
+  // those of messages whose media is only downloaded after "Click to download media"
   const mediaItems = useMemo(() => {
     const items: Array<LightboxItem> = [];
-    for (const m of msgs) for (const a of m.attachments) if ((isImage(a.contentType) || isVideo(a.contentType)) && a.flags !== 1 && a.local) items.push({ message: m, attachment: a });
+    const trusted = client.isTrustedForDownload(convoId);
+    for (const m of msgs) {
+      if (m.deleted || (!m.outgoing && !trusted && m.attachments.some(a => !a.local))) continue;
+      for (const a of m.attachments) if (isVisualMedia(a)) items.push({ message: m, attachment: a });
+    }
     return items;
   }, [client.version, convoId]);
 
@@ -95,7 +102,7 @@ export function ConversationView(props: { client: SessionClient; convoId: string
         <button class="icon-btn back" aria-label="Back" onClick={props.onBack}>
           <ArrowLeft size={22} />
         </button>
-        <Avatar client={client} id={convoId} name={title} size={38} />
+        <ViewableAvatar client={client} id={convoId} name={title} size={38} />
         <div class="convo-title">
           <div class="name" data-testid="conversation-title">
             {title}
@@ -197,7 +204,15 @@ export function ConversationView(props: { client: SessionClient; convoId: string
       {dragging && <div class="drop-overlay">Drop files to attach</div>}
       {showSettings && <ConversationSettings client={client} convoId={convoId} onClose={() => setShowSettings(false)} onClosed={props.onClosed} />}
       {forward && <ForwardDialog client={client} message={forward} onClose={() => setForward(null)} />}
-      {lightbox && <Lightbox client={client} items={lightbox.items} index={lightbox.index} onClose={() => setLightbox(null)} />}
+      {lightbox && (
+        <Lightbox
+          client={client}
+          items={lightbox.items}
+          index={lightbox.index}
+          onClose={() => setLightbox(null)}
+          onSave={it => void saveAttachment(client, it.message, it.attachment)}
+        />
+      )}
     </section>
   );
 }

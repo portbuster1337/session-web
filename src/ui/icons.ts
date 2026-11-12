@@ -59,6 +59,7 @@ export {
   Pin,
   PinOff,
   Plane,
+  Play,
   Plus,
   QrCode,
   RefreshCw,
@@ -87,4 +88,6 @@ export {
   VenetianMask,
   Volleyball,
   X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-preact';
