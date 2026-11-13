@@ -4,12 +4,13 @@ import type { Conversation } from '../client/types';
 import { Avatar, ContextMenu, DialogHost, Modal, Spinner, Toasts, confirmDialog, toast, type MenuItem } from './components';
 import { useClient, useMediaQuery } from './hooks';
 import { ConversationView } from './conversation';
-import { NewConversationDialog, NewGroupDialog, SettingsDialog } from './dialogs';
+import { JoinCommunityDialog, NewConversationDialog, NewGroupDialog, SettingsDialog } from './dialogs';
 import { conversationActions } from './actions';
 import { previewText } from './systemText';
-import { t } from './strings';
+import { t, tStripped } from './strings';
+import { isCommunityId } from '../core/sogs';
 import { formatTime, isGroup } from './util';
-import { ArrowLeft, EyeOff, MessageSquarePlus, MessageSquareWarning, Pin, Plus, Timer, Users } from './icons';
+import { ArrowLeft, EyeOff, Globe, MessageSquarePlus, MessageSquareWarning, Pin, Plus, Timer, Users } from './icons';
 import { applyTheme, onSystemThemeChange, themeForSystem } from './theme';
 import { relaysFor } from './relays';
 import { lockEverything, session } from './session';
@@ -17,7 +18,7 @@ import { AccountRail, AddAccountDialog, useSession } from './accounts';
 import type { OpenConversation } from './platform';
 import { syncDecoySettings } from '../client/accounts';
 
-type DialogState = null | 'new' | 'group' | 'settings' | 'name' | 'add-account';
+type DialogState = null | 'new' | 'group' | 'join' | 'settings' | 'name' | 'add-account';
 type MenuState = { x: number; y: number; items: Array<MenuItem> } | null;
 
 /** The open accounts: the one shown, and what is about all of them (locking, the title, notifications). */
@@ -193,7 +194,7 @@ export function App(props: { client: SessionClient }) {
             <NetDot client={client} />
             {tab === 'chats' && (
               <div class="menu-wrap">
-                <NewMenu onNew={() => setDialog('new')} onGroup={() => setDialog('group')} />
+                <NewMenu onNew={() => setDialog('new')} onGroup={() => setDialog('group')} onJoin={() => setDialog('join')} />
               </div>
             )}
           </header>
@@ -277,7 +278,7 @@ export function App(props: { client: SessionClient }) {
                 {chats.length === 0 ? (
                   <>
                     <p data-testid="empty-conversation-list">{t('conversationsNone')}</p>
-                    <p class="muted">Hit the plus button to start a chat or create a group.</p>
+                    <p class="muted">{t('onboardingHitThePlusButton')}</p>
                   </>
                 ) : (
                   <p class="muted">Select a conversation or start a new one.</p>
@@ -305,6 +306,17 @@ export function App(props: { client: SessionClient }) {
           client={client}
           onClose={() => setDialog(null)}
           onCreated={id => {
+            setDialog(null);
+            setTab('chats');
+            setOpenId(id);
+          }}
+        />
+      )}
+      {dialog === 'join' && (
+        <JoinCommunityDialog
+          client={client}
+          onClose={() => setDialog(null)}
+          onOpen={id => {
             setDialog(null);
             setTab('chats');
             setOpenId(id);
@@ -344,7 +356,7 @@ function NetDot(props: { client: SessionClient }) {
   return <span class={`net-dot ${s}`} title={label} aria-label={label} role="img" />;
 }
 
-function NewMenu(props: { onNew: () => void; onGroup: () => void }) {
+function NewMenu(props: { onNew: () => void; onGroup: () => void; onJoin: () => void }) {
   const [open, setOpen] = useState(false);
   useEffect(() => {
     if (!open) return;
@@ -365,6 +377,9 @@ function NewMenu(props: { onNew: () => void; onGroup: () => void }) {
           <button role="menuitem" onClick={props.onGroup}>
             <Users size={18} /> Create Group
           </button>
+          <button role="menuitem" onClick={props.onJoin} data-testid="join-community-menu-item">
+            <Globe size={18} /> {tStripped('communityJoin')}
+          </button>
         </div>
       )}
     </>
@@ -378,9 +393,10 @@ function ConvoRow(props: { client: SessionClient; convo: Conversation; active: b
   const typing = client.isTyping(convo.id);
   const name = client.displayName(convo.id);
   const group = isGroup(convo.id);
+  const community = isCommunityId(convo.id);
   const visible = !!last && last.kind === 'visible' && !last.deleted;
   let snippet = last ? previewText(client, last) : '';
-  if (visible && group && !last.outgoing) snippet = `${client.authorName(last.author)}: ${snippet}`;
+  if (visible && (group || community) && !last.outgoing) snippet = `${client.authorName(last.author)}: ${snippet}`;
   if (visible && last.outgoing) snippet = `You: ${snippet}`;
   if (convo.draft) snippet = `Draft: ${convo.draft}`;
   const unread = convo.unread > 0 || !!convo.markedUnread;

@@ -82,8 +82,8 @@ export function useAttachmentUrl(client: SessionClient, att: Attachment | null |
 }
 
 export function useAvatarUrl(client: SessionClient, convoId: string): string | null {
-  const isMe = convoId === client.sessionId || convoId === 'me';
-  const av = isMe ? client.account.avatar : client.convos.get(convoId)?.avatar;
+  const isMe = convoId === 'me' || client.isMe(convoId);
+  const av = client.avatarOf(convoId);
   const ready = av?.state === 'ready';
   const key = ready ? `avatar:${isMe ? 'me' : convoId}:${av!.url}` : null;
   return useCachedUrl(key, () => client.getAvatarBytes(isMe ? 'me' : convoId), av?.contentType || 'image/webp');

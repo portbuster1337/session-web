@@ -1271,9 +1271,91 @@ select.input {
 
 .invite-card {
   display: flex;
-  flex-direction: column;
-  gap: 6px;
+  align-items: center;
+  gap: 10px;
   padding: 6px 2px;
+  min-width: 220px;
+  max-width: 320px;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.invite-card:disabled {
+  cursor: default;
+}
+
+.invite-card .invite-icon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.invite-card .name {
+  font-weight: 600;
+}
+
+.block {
+  display: block;
+}
+
+.center-text {
+  text-align: center;
+}
+
+.section-title {
+  margin: 18px 0 8px;
+  font-weight: 600;
+}
+
+.room-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 46vh;
+  overflow-y: auto;
+}
+
+.room-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 10px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.room-row:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+.room-row:disabled {
+  opacity: 0.7;
+  cursor: default;
+}
+
+.room-row .room-name {
+  display: block;
+  font-weight: 600;
+}
+
+.community-description {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: 4px 0 12px;
 }
 
 .reactions {
@@ -1293,6 +1375,44 @@ select.input {
 
 .reaction.mine {
   border-color: var(--accent);
+}
+
+.mention {
+  font-weight: 700;
+  unicode-bidi: plaintext;
+}
+
+.mention.me {
+  background: var(--accent);
+  color: var(--on-accent);
+  border-radius: 4px;
+  padding: 0 2px;
+}
+
+.reaction-overflow {
+  display: flex;
+  align-items: center;
+  border: 0;
+  background: none;
+  padding: 0 4px 0 0;
+  cursor: pointer;
+}
+
+.reaction-overflow span {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  margin-right: -9px;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  background: var(--panel);
+  font-size: 13px;
+}
+
+.show-less {
+  align-self: center;
+  margin-top: 4px;
 }
 
 .msg-actions {

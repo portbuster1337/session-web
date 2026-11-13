@@ -11,8 +11,8 @@ export type Avatar = {
 
 export type Conversation = {
   id: string;
-  /** 'group' for 03-prefixed closed groups */
-  type?: 'private' | 'group';
+  /** 'group' for 03-prefixed closed groups, 'community' for rooms of community servers (client/communities.ts) */
+  type?: 'private' | 'group' | 'community';
   name?: string;
   nickname?: string;
   avatar?: Avatar;
@@ -90,8 +90,12 @@ export type Message = {
   body?: string;
   attachments: Array<Attachment>;
   quote?: { id: number; author: string };
-  /** emoji -> session ids that reacted */
+  /** emoji -> session ids that reacted (in communities: blinded IDs, as many as the server lists) */
   reactions?: Record<string, Array<string>>;
+  /** communities: how many reacted with each emoji (the server lists only some of them) */
+  reactionCounts?: Record<string, number>;
+  /** communities: the message's ID on the server */
+  serverId?: number;
   status?: 'sending' | 'sent' | 'failed' | 'read';
   error?: string;
   hash?: string;

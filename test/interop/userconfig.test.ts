@@ -31,6 +31,12 @@ import {
   userGroupsMarkInvited,
   userGroupsMarkKicked,
   userGroupsSet,
+  userGroupsSetCommunity,
+  userGroupsEraseCommunity,
+  userGroupsCommunities,
+  volatileSetCommunity,
+  volatileEraseCommunity,
+  volatileGetAllCommunities,
   volatileErase1o1,
   volatileEraseGroup,
   volatileGetAll1o1,
@@ -39,6 +45,7 @@ import {
   wrapConfig,
   type UserConfigNs,
 } from '../../src/core/userConfigs';
+import { parseCommunityUrl } from '../../src/core/sogs';
 
 await sodiumReady();
 
@@ -173,6 +180,12 @@ function runWeb(us: Identity, ops: Array<Op>, lib: Array<Out>): WebRun {
         case 'vol_erase_group':
           volatileEraseGroup(cfg, id);
           break;
+        case 'vol_community':
+          volatileSetCommunity(cfg, parseCommunityUrl(op.url as string), (op.lastRead as number) ?? 0, !!op.unread, Date.now());
+          break;
+        case 'vol_erase_community':
+          volatileEraseCommunity(cfg, parseCommunityUrl(op.url as string));
+          break;
         case 'group_set':
           userGroupsSet(cfg, {
             id,
@@ -195,6 +208,14 @@ function runWeb(us: Identity, ops: Array<Op>, lib: Array<Out>): WebRun {
           break;
         case 'group_erase':
           userGroupsErase(cfg, id);
+          break;
+        case 'community_set': {
+          const a = parseCommunityUrl(op.url as string);
+          userGroupsSetCommunity(cfg, a, (op.priority as number) ?? 0);
+          break;
+        }
+        case 'community_erase':
+          userGroupsEraseCommunity(cfg, parseCommunityUrl(op.url as string));
           break;
         default:
           throw new Error(`unknown op ${op.op}`);
@@ -414,6 +435,47 @@ test('ConvoInfoVolatile: read positions and "Mark unread" for chats and groups',
   assert.ok(!vol.has(y));
 });
 
+test('ConvoInfoVolatile: read positions and "Mark unread" for communities (servers removed with their last room)', { skip: !have }, () => {
+  const seed = randomBytes(32);
+  const us = identityFromSeed(seed);
+  const pk = toHex(randomBytes(32));
+  const pk2 = toHex(randomBytes(32));
+  const t = Date.now();
+  const a = `https://open.getsession.org/session-updates?public_key=${pk}`;
+  const b = `https://open.getsession.org/Lokinet-Updates?public_key=${pk}`;
+  const c = `http://example.org:8080/r/Main?public_key=${pk2}`;
+  const ops: Array<Op> = [
+    { op: 'vol_community', ns: 4, url: a, lastRead: t - 5000 },
+    { op: 'vol_community', ns: 4, url: b, lastRead: t - 3000, unread: true },
+    // read long ago: only the server's key is written
+    { op: 'vol_community', ns: 4, url: c, lastRead: t - 40 * 86400_000 },
+    { op: 'push', ns: 4, label: 'v1' },
+    { op: 'confirm', ns: 4, label: 'v1' },
+    { op: 'merge', dev: 'b', ns: 4, from: ['v1'] },
+    { op: 'state', dev: 'b', ns: 4 },
+    // the read position never goes back; the room in another case is the same room
+    { op: 'vol_community', dev: 'b', ns: 4, url: a, lastRead: t - 9000 },
+    { op: 'vol_community', dev: 'b', ns: 4, url: `https://open.getsession.org/LOKINET-updates?public_key=${pk}`, lastRead: t - 100 },
+    { op: 'vol_community', dev: 'b', ns: 4, url: c, lastRead: t - 1000, unread: true },
+    { op: 'push', dev: 'b', ns: 4, label: 'v2' },
+    { op: 'confirm', dev: 'b', ns: 4, label: 'v2' },
+    { op: 'merge', ns: 4, from: ['v2'] },
+    { op: 'state', ns: 4 },
+    { op: 'vol_erase_community', ns: 4, url: a },
+    { op: 'vol_erase_community', ns: 4, url: `http://example.org:8080/nothere?public_key=${pk2}` },
+    { op: 'vol_erase_community', ns: 4, url: c },
+    { op: 'push', ns: 4, label: 'v3' },
+    { op: 'state', ns: 4 },
+    { op: 'vol_erase_community', ns: 4, url: b },
+    { op: 'push', ns: 4, label: 'v4' },
+    { op: 'state', ns: 4 },
+  ];
+  const { web } = compare(us, toHex(seed), ops);
+  const read = volatileGetAllCommunities(web.devs.get('b:4')!).map(v => `${v.base}/${v.room} ${v.lastReadMs - t} ${v.unread}`).sort();
+  assert.deepEqual(read, ['http://example.org:8080/main -1000 true', 'https://open.getsession.org/lokinet-updates -100 false', 'https://open.getsession.org/session-updates -5000 false']);
+  assert.deepEqual(volatileGetAllCommunities(web.devs.get('a:4')!), []);
+});
+
 test('UserGroups: admin and member groups, invites, kicked, destroyed, erased', { skip: !have }, () => {
   const seed = randomBytes(32);
   const us = identityFromSeed(seed);
@@ -451,6 +513,40 @@ test('UserGroups: admin and member groups, invites, kicked, destroyed, erased', 
   assert.equal(groups.get(adminId)?.secretKey, undefined);
   assert.equal(groups.get(other)?.removedStatus, 0);
   assert.ok(!groups.has(member));
+});
+
+test('UserGroups: communities joined, pinned, left (rooms written in any case, servers removed with their last room)', { skip: !have }, () => {
+  const seed = randomBytes(32);
+  const us = identityFromSeed(seed);
+  const pk = toHex(randomBytes(32));
+  const pk2 = toHex(randomBytes(32));
+  const ops: Array<Op> = [
+    { op: 'community_set', ns: 5, url: `https://open.getsession.org/Session-Updates?public_key=${pk}` },
+    { op: 'community_set', ns: 5, url: `https://open.getsession.org/lokinet?public_key=${pk}`, priority: 1 },
+    { op: 'community_set', ns: 5, url: `http://Example.ORG:8080/r/Main_Room?public_key=${pk2}` },
+    { op: 'push', ns: 5, label: 'c1' },
+    { op: 'confirm', ns: 5, label: 'c1' },
+    { op: 'merge', dev: 'b', ns: 5, from: ['c1'] },
+    { op: 'state', dev: 'b', ns: 5 },
+    // the same room in another case keeps the case it was first written in
+    { op: 'community_set', dev: 'b', ns: 5, url: `https://open.getsession.org/session-updates?public_key=${pk}`, priority: 1 },
+    { op: 'community_erase', dev: 'b', ns: 5, url: `http://example.org:8080/main_room?public_key=${pk2}` },
+    { op: 'push', dev: 'b', ns: 5, label: 'c2' },
+    { op: 'confirm', dev: 'b', ns: 5, label: 'c2' },
+    { op: 'merge', ns: 5, from: ['c2'] },
+    { op: 'state', ns: 5 },
+    { op: 'community_set', ns: 5, url: `https://open.getsession.org/lokinet?public_key=${pk}`, priority: -1 },
+    { op: 'community_erase', ns: 5, url: `https://open.getsession.org/nothere?public_key=${pk}` },
+    { op: 'community_set', ns: 5, url: `https://open.getsession.org/bad room?public_key=${pk}` },
+    { op: 'community_set', ns: 5, url: `https://open.getsession.org/room` },
+    { op: 'push', ns: 5, label: 'c3' },
+    { op: 'state', ns: 5 },
+  ];
+  const { web, lib } = compare(us, toHex(seed), ops);
+  crossFeedBoth(us, toHex(seed), 5, web.outs[17].msgs!, (lib[17].msgs as Array<string>).map(fromHex));
+  const rooms = userGroupsCommunities(web.devs.get('a:5')!).map(c => `${c.base}/${c.room} ${c.priority}`).sort();
+  assert.deepEqual(rooms, ['https://open.getsession.org/Session-Updates 1', 'https://open.getsession.org/lokinet -1']);
+  assert.deepEqual(userGroupsCommunities(web.devs.get('b:5')!).map(c => c.pubkey), [pk, pk]);
 });
 
 test('large configs are split into multipart messages and reassembled, both ways', { skip: !have }, () => {

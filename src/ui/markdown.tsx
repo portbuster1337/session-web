@@ -44,11 +44,39 @@ function CodeBlock(props: { code: string; lang?: string }) {
   );
 }
 
-function InlineNodes(props: { nodes: Array<Inline>; onLink: (href: string) => void }): ComponentChildren {
+/** how a mention (@ and an Account or blinded ID) is shown: a name, and whether it is us */
+export type MentionFn = (id: string) => { name: string; me: boolean; suffix?: string };
+
+const MENTIONS = /@((?:[01]5)?[0-9a-fA-F]{64})(?![0-9a-fA-F])/g;
+
+/** session-desktop AddMentions / Mention: "@Name", and "@You" highlighted */
+function TextWithMentions(props: { text: string; mention?: MentionFn }): ComponentChildren {
+  const { text, mention } = props;
+  if (!mention || !text.includes('@')) return text;
+  const out: Array<ComponentChildren> = [];
+  let last = 0;
+  let k = 0;
+  for (const m of text.matchAll(MENTIONS)) {
+    if (m.index! > last) out.push(text.slice(last, m.index));
+    const r = mention(m[1]);
+    out.push(
+      <span key={k++} class={`mention ${r.me ? 'me' : ''}`} title={m[1]} data-testid="mention">
+        @{r.name}
+        {r.suffix ? ` ${r.suffix}` : ''}
+      </span>
+    );
+    last = m.index! + m[0].length;
+  }
+  if (!k) return text;
+  if (last < text.length) out.push(text.slice(last));
+  return out;
+}
+
+function InlineNodes(props: { nodes: Array<Inline>; onLink: (href: string) => void; mention?: MentionFn }): ComponentChildren {
   return props.nodes.map((n, i) => {
     switch (n.t) {
       case 'text':
-        return n.v;
+        return props.mention ? <TextWithMentions key={i} text={n.v} mention={props.mention} /> : n.v;
       case 'link':
         return (
           <a
@@ -73,26 +101,26 @@ function InlineNodes(props: { nodes: Array<Inline>; onLink: (href: string) => vo
       case 'strong':
         return (
           <strong key={i}>
-            <InlineNodes nodes={n.c} onLink={props.onLink} />
+            <InlineNodes nodes={n.c} onLink={props.onLink} mention={props.mention} />
           </strong>
         );
       case 'em':
         return (
           <em key={i}>
-            <InlineNodes nodes={n.c} onLink={props.onLink} />
+            <InlineNodes nodes={n.c} onLink={props.onLink} mention={props.mention} />
           </em>
         );
       case 'del':
         return (
           <del key={i}>
-            <InlineNodes nodes={n.c} onLink={props.onLink} />
+            <InlineNodes nodes={n.c} onLink={props.onLink} mention={props.mention} />
           </del>
         );
     }
   });
 }
 
-function Blocks(props: { blocks: Array<Block>; onLink: (href: string) => void }): ComponentChildren {
+function Blocks(props: { blocks: Array<Block>; onLink: (href: string) => void; mention?: MentionFn }): ComponentChildren {
   return props.blocks.map((b, i) => {
     switch (b.t) {
       case 'para':
@@ -101,7 +129,7 @@ function Blocks(props: { blocks: Array<Block>; onLink: (href: string) => void })
             {b.lines.map((line, j) => (
               <Fragment key={j}>
                 {j > 0 && <br />}
-                <InlineNodes nodes={line} onLink={props.onLink} />
+                <InlineNodes nodes={line} onLink={props.onLink} mention={props.mention} />
               </Fragment>
             ))}
           </p>
@@ -111,13 +139,13 @@ function Blocks(props: { blocks: Array<Block>; onLink: (href: string) => void })
       case 'quote':
         return (
           <blockquote key={i} class="md-quote">
-            <Blocks blocks={b.c} onLink={props.onLink} />
+            <Blocks blocks={b.c} onLink={props.onLink} mention={props.mention} />
           </blockquote>
         );
       case 'list': {
         const items = b.items.map((it, j) => (
           <li key={j}>
-            <Blocks blocks={it.c} onLink={props.onLink} />
+            <Blocks blocks={it.c} onLink={props.onLink} mention={props.mention} />
           </li>
         ));
         return b.ordered ? (
@@ -135,13 +163,13 @@ function Blocks(props: { blocks: Array<Block>; onLink: (href: string) => void })
 }
 
 /** A message's text: formatted (unless turned off), with links that open only after confirming. */
-export function MessageText(props: { text: string; formatting?: boolean }) {
+export function MessageText(props: { text: string; formatting?: boolean; mention?: MentionFn }) {
   const [url, setUrl] = useState<string | null>(null);
   const blocks = useMemo(() => (props.formatting === false ? plainBlocks(props.text) : parseMarkdown(props.text)), [props.text, props.formatting]);
   return (
     <>
       <div class="body-text md" data-testid="message-text">
-        <Blocks blocks={blocks} onLink={setUrl} />
+        <Blocks blocks={blocks} onLink={setUrl} mention={props.mention} />
       </div>
       {url && (
         <Confirm

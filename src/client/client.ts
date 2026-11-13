@@ -32,12 +32,18 @@ import {
   userGroupsMarkKicked,
   userGroupsOtherCounts,
   userGroupsSet,
+  userGroupsCommunities,
+  userGroupsEraseCommunity,
+  userGroupsSetCommunity,
   utf8Truncate,
   volatileErase1o1,
+  volatileEraseCommunity,
   volatileEraseGroup,
   volatileGetAll1o1,
+  volatileGetAllCommunities,
   volatileGetAllGroups,
   volatileSet1o1,
+  volatileSetCommunity,
   volatileSetGroup,
   type ConfigDump,
   type GroupSet,
@@ -73,12 +79,16 @@ import {
 import type { Snode, Transport } from '../core/net/types';
 import * as M from './messages';
 import { GroupManager, type GroupState } from './groups';
+import { CommunityFileGoneError, CommunityManager, type CommunitiesState, type CommunityProfiles } from './communities';
+import { sniffMime } from './media';
 import { isGroupId } from '../core/groups';
+import { isBlindedId, isCommunityId } from '../core/sogs';
 import {
   DEFAULT_RECENT_REACTIONS,
   DEFAULT_SETTINGS,
   type AccountRecord,
   type Attachment,
+  type Avatar,
   type Conversation,
   type ExpirationMode,
   type Message,
@@ -127,6 +137,9 @@ const POLL_ACTIVE_MS = 3000;
 const POLL_BACKGROUND_MS = 15000;
 const USER_NAMESPACES = [NS.Default, NS.UserProfile, NS.Contacts, NS.UserGroups, NS.ConvoInfoVolatile];
 
+/** session-desktop PubKey.regexForPubkeys after an @: a mention of someone */
+export const MENTION = /@((?:[01]5)?[0-9a-fA-F]{64})(?![0-9a-fA-F])/g;
+
 /** session-desktop PubKey.shorten */
 export function shortenId(id: string): string {
   return id.length <= 8 ? id : `(${id.slice(0, 4)}...${id.slice(-4)})`;
@@ -152,6 +165,7 @@ export class SessionClient {
   readonly id: Identity;
   readonly net: Network;
   readonly groups: GroupManager;
+  readonly communities: CommunityManager;
   account: AccountRecord;
   settings: Settings = { ...DEFAULT_SETTINGS };
   convos = new Map<string, Conversation>();
@@ -203,6 +217,7 @@ export class SessionClient {
     this.net = new Network(transport, hooks.log);
     this.net.onChange = () => this.markDirty('net');
     this.groups = new GroupManager(this);
+    this.communities = new CommunityManager(this);
     this.userConfigs = this.makeUserConfigs({});
   }
 
@@ -271,6 +286,7 @@ export class SessionClient {
     }
     this.userConfigs = this.makeUserConfigs(this.configs.dumps ?? {});
     this.groups.load(await this.vault.getJSON<Array<GroupState>>('groups'));
+    this.communities.load(await this.vault.getJSON<CommunitiesState>('communities'), await this.vault.getJSON<CommunityProfiles>('community-profiles'));
     this.restoring = !!this.account.restoring;
     this.ensureNoteToSelf();
     // anything left in "sending" state from a previous run failed
@@ -288,6 +304,9 @@ export class SessionClient {
     this.emit();
     this.tickTimer = setInterval(() => this.tick(), 1000);
     void this.pollLoop();
+    this.communities.start();
+    // (communities of the config that could not be joined last time are tried again)
+    this.communities.applyUserGroups(userGroupsCommunities(this.userConfigs[5]), !!this.configs.synced);
     // changes not pushed before the last stop
     if (USER_CONFIG_NAMESPACES.some(ns => this.userConfigs[ns].needsPush())) this.schedulePush(3000);
     void this.maintainAvatar().catch(() => undefined);
@@ -295,6 +314,7 @@ export class SessionClient {
 
   async stop() {
     this.stopped = true;
+    this.communities.stop();
     if (this.pollTimer) clearTimeout(this.pollTimer);
     if (this.tickTimer) clearInterval(this.tickTimer);
     if (this.pushTimer) clearTimeout(this.pushTimer);
@@ -356,6 +376,8 @@ export class SessionClient {
           entries.push(['poll', this.poll]);
         } else if (k === 'configs') entries.push(['configs', this.exportConfigs()]);
         else if (k === 'groups') entries.push(['groups', this.groups.export()]);
+        else if (k === 'communities') entries.push(['communities', this.communities.export()]);
+        else if (k === 'community-profiles') entries.push(['community-profiles', this.communities.exportProfiles()]);
         else if (k.startsWith('msgs:')) {
           const id = k.slice(5);
           if (this.convos.has(id)) entries.push([k, this.messages.get(id) ?? []]);
@@ -436,6 +458,7 @@ export class SessionClient {
           const g = this.groups.get(c.id);
           return !!g && !g.invitePending;
         }
+        if (isCommunityId(c.id)) return !!this.communities.get(c.id);
         // message requests (not approved by us) live in the separate "Message Requests" list
         return !!c.active && (c.approved || c.id === this.sessionId);
       })
@@ -472,13 +495,49 @@ export class SessionClient {
     if (convoId === this.sessionId) return 'Note to Self';
     const c = this.convos.get(convoId);
     if (isGroupId(convoId)) return c?.name || this.groups.get(convoId)?.name || 'Unknown';
+    if (isCommunityId(convoId)) return c?.name || this.communities.get(convoId)?.name || 'Unknown';
+    if (isBlindedId(convoId)) return this.communities.profileOf(convoId)?.name || shortenId(convoId);
     return c?.nickname || c?.name || shortenId(convoId);
   }
 
   authorName(sessionId: string): string {
-    if (sessionId === this.sessionId) return this.account.displayName || 'You';
+    if (this.isMe(sessionId)) return this.account.displayName || 'You';
+    if (isBlindedId(sessionId)) return this.communities.profileOf(sessionId)?.name || shortenId(sessionId);
     const c = this.convos.get(sessionId);
     return c?.nickname || c?.name || shortenId(sessionId);
+  }
+
+  /**
+   * A mention (session-desktop Mention): "You" for us (also our blinded IDs), else the name we
+   * know them by, else the shortened ID.
+   */
+  mentionName(id: string): { name: string; me: boolean } {
+    const key = id.toLowerCase();
+    if (this.isMe(key)) return { name: 'You', me: true };
+    return { name: this.authorName(key), me: false };
+  }
+
+  /** Text with its mentions (@ and an Account or blinded ID) as names (session-desktop getNotificationText). */
+  withMentionNames(text: string): string {
+    return text.replace(MENTION, (_, id: string) => `@${this.mentionName(id).name}`);
+  }
+
+  /** Our Account ID, or our blinded ID on the server of a community we are in. */
+  isMe(id: string): boolean {
+    return id === this.sessionId || (isBlindedId(id) && this.communities.isUs(id));
+  }
+
+  /** How we appear in a conversation: our Account ID, or in a community our blinded ID there. */
+  meIn(convoId: string): string {
+    const r = isCommunityId(convoId) ? this.communities.get(convoId) : undefined;
+    return r ? this.communities.ourId(r) : this.sessionId;
+  }
+
+  /** The profile picture of us, of a conversation, or of a community member. */
+  avatarOf(id: string): Avatar | undefined {
+    if (id === 'me' || this.isMe(id)) return this.account.avatar;
+    if (isBlindedId(id)) return this.communities.profileOf(id)?.avatar;
+    return this.convos.get(id)?.avatar;
   }
 
   getMessages(convoId: string): Array<Message> {
@@ -505,9 +564,9 @@ export class SessionClient {
   }
 
   configNotice(): string | null {
-    const { communities: o, legacyGroups: g } = userGroupsOtherCounts(this.userConfigs[5]);
-    if (!g && !o) return null;
-    return `${g ? `${g} group${g > 1 ? 's' : ''}` : ''}${g && o ? ' and ' : ''}${o ? `${o} communit${o > 1 ? 'ies' : 'y'}` : ''} from your account ${g + o > 1 ? 'are' : 'is'} not shown: communities are not supported by this web client yet.`;
+    const { legacyGroups: g } = userGroupsOtherCounts(this.userConfigs[5]);
+    if (!g) return null;
+    return `${g} legacy group${g > 1 ? 's' : ''} from your account ${g > 1 ? 'are' : 'is'} not shown: Session replaced legacy groups with the current groups.`;
   }
 
   private newConvo(id: string): Conversation {
@@ -665,7 +724,7 @@ export class SessionClient {
   }
 
   async getAvatarBytes(convoId: string | 'me'): Promise<Uint8Array | undefined> {
-    const key = convoId === 'me' || convoId === this.sessionId ? 'avatar:me' : `avatar:${convoId}`;
+    const key = convoId === 'me' || this.isMe(convoId) ? 'avatar:me' : `avatar:${convoId}`;
     return this.vault.getBytes(key);
   }
 
@@ -708,7 +767,7 @@ export class SessionClient {
     if (existing) return existing;
     const p = (async () => {
       const isMe = convoId === 'me' || convoId === this.sessionId;
-      const av = isMe ? this.account.avatar : this.convos.get(convoId)?.avatar;
+      const av = isMe ? this.account.avatar : this.avatarOf(convoId);
       if (!av?.url || !av.key) return;
       try {
         const enc = await downloadFromFileServer(this.net, av.url);
@@ -724,19 +783,22 @@ export class SessionClient {
         av.state = 'ready';
         this.avatarRetries.delete(convoId);
       } catch (e) {
-        this.log('warn', `avatar download failed: ${(e as Error).message}`);
+        const gone = e instanceof FileNotFoundError;
+        this.log(gone ? 'info' : 'warn', `avatar download failed: ${(e as Error).message}`);
         av.state = 'failed';
-        // like session-desktop's AvatarDownloadJob: try again later (a path or the file server may be down)
+        // like session-desktop's AvatarDownloadJob: try again later (a path or the file server may be
+        // down), unless the file is gone (it expired)
         const n = (this.avatarRetries.get(convoId) ?? 0) + 1;
         this.avatarRetries.set(convoId, n);
-        if (n <= 6 && !this.stopped) {
+        if (n <= 6 && !this.stopped && !gone) {
           setTimeout(() => {
-            const cur = isMe ? this.account.avatar : this.convos.get(convoId)?.avatar;
+            const cur = isMe ? this.account.avatar : this.avatarOf(convoId);
             if (!this.stopped && cur?.url === av.url && cur.state === 'failed') void this.downloadAvatar(convoId);
           }, Math.min(300_000, 10_000 * 2 ** (n - 1)));
         }
       }
       if (isMe) this.markDirty('account');
+      else if (isBlindedId(convoId)) this.communities.profilesChanged();
       else this.markDirty('convos');
       this.emit();
     })().finally(() => this.downloads.delete(key));
@@ -767,7 +829,7 @@ export class SessionClient {
         }
       }
       if (this.stopped) break;
-      const visible = this.hooks.isVisible ? this.hooks.isVisible() : true;
+      const visible = this.isVisible();
       const delay = more ? 50 : this.consecutiveFailures ? Math.min(30000, 2000 * this.consecutiveFailures) : visible ? POLL_ACTIVE_MS : POLL_BACKGROUND_MS;
       await new Promise<void>(resolve => {
         this.pollTimer = setTimeout(resolve, delay);
@@ -782,6 +844,12 @@ export class SessionClient {
   pollNow() {
     if (this.pollTimer) clearTimeout(this.pollTimer);
     this.wakePoll?.();
+    this.communities.pollNow();
+  }
+
+  /** @internal the window is visible (polls are more frequent then) */
+  isVisible(): boolean {
+    return this.hooks.isVisible ? this.hooks.isVisible() : true;
   }
 
   /** Polls our swarm once; returns true if the node indicated more messages are available. */
@@ -1014,7 +1082,11 @@ export class SessionClient {
   /** session-desktop handleConvoInfoVolatileUpdate: read positions and "Mark unread" */
   private applyConvoInfoConfig() {
     const cfg = this.userConfigs[4];
-    for (const v of [...volatileGetAll1o1(cfg), ...volatileGetAllGroups(cfg)]) {
+    const communities = volatileGetAllCommunities(cfg).flatMap(v => {
+      const r = this.communities.find(v.base, v.room);
+      return r ? [{ id: r.id, lastReadMs: v.lastReadMs, unread: v.unread }] : [];
+    });
+    for (const v of [...volatileGetAll1o1(cfg), ...volatileGetAllGroups(cfg), ...communities]) {
       const c = this.convos.get(v.id);
       if (!c) continue;
       let changed = false;
@@ -1039,6 +1111,12 @@ export class SessionClient {
     for (const g of userGroupsGetAll(cfg)) if (isErasedGroupStub(g)) changed = userGroupsErase(cfg, g.id) || changed;
     if (changed) this.configChanged();
     this.groups.applyUserGroups(userGroupsGetAll(cfg), !!this.configs.synced);
+    this.communities.applyUserGroups(userGroupsCommunities(cfg), !!this.configs.synced);
+  }
+
+  /** @internal where a joined community was read up to on our other devices (ConvoInfoVolatile) */
+  communityReadPosition(r: { base: string; room: string }): number {
+    return volatileGetAllCommunities(this.userConfigs[4]).find(x => this.communities.sameRoom(x, r))?.lastReadMs ?? 0;
   }
 
   /** First complete fetch of the configs: from now on local changes are pushed; local-only data is added. */
@@ -1145,8 +1223,39 @@ export class SessionClient {
       // for groups only the priority comes from the conversation (session-desktop)
       if (userGroupsGet(cfg[5], c.id)) changed = userGroupsSet(cfg[5], { id: c.id, priority: c.priority }) || changed;
       if (c.active) changed = volatileSetGroup(cfg[4], c.id, c.lastReadTs, !!c.markedUnread, nowMs) || changed;
+    } else if (isCommunityId(c.id)) {
+      // session-desktop insertCommunityIntoWrapper and insertConvoFromDBIntoWrapperAndRefresh (Community)
+      const r = this.communities.get(c.id);
+      if (!r) return false;
+      const ref = this.communityConfigRef(r);
+      changed = userGroupsSetCommunity(cfg[5], ref, c.priority) || changed;
+      changed = volatileSetCommunity(cfg[4], ref, c.lastReadTs, !!c.markedUnread, nowMs) || changed;
     }
     return changed;
+  }
+
+  /**
+   * How a room is written in the UserGroups config: Session's server can be there as http:// (older
+   * clients) where this client uses https://; the entry there is used rather than adding another.
+   */
+  private communityConfigRef(r: { base: string; room: string; pubkey: string }): { base: string; room: string; pubkey: string } {
+    const e = userGroupsCommunities(this.userConfigs[5]).find(x => this.communities.sameRoom(x, r));
+    return e ? { base: e.base, room: e.room, pubkey: e.pubkey } : { base: r.base, room: r.room, pubkey: r.pubkey };
+  }
+
+  /** @internal UserGroups (and ConvoInfoVolatile) changes made by the community manager */
+  configCommunities(fn: (ops: { set: (r: { base: string; room: string; pubkey: string }, priority: number) => boolean; erase: (r: { base: string; room: string; pubkey: string }) => boolean }) => boolean) {
+    this.withConfig(() =>
+      fn({
+        set: (r, priority) => userGroupsSetCommunity(this.userConfigs[5], this.communityConfigRef(r), priority),
+        erase: r => {
+          const ref = this.communityConfigRef(r);
+          const a = userGroupsEraseCommunity(this.userConfigs[5], ref);
+          const b = volatileEraseCommunity(this.userConfigs[4], ref);
+          return a || b;
+        },
+      })
+    );
   }
 
   private writeGroupToConfig(g: GroupState): boolean {
@@ -1504,6 +1613,11 @@ export class SessionClient {
     c.active = true;
     c.lastActivity = Math.max(c.lastActivity, sentAt);
     this.insertMessage(msg);
+    // ours (from another device): read up to it (session-desktop markConvoAsReadIfOutgoingMessage)
+    if (fromUs && sentAt > c.lastReadTs) {
+      c.lastReadTs = sentAt;
+      this.recomputeUnread(c);
+    }
     if (!fromUs) {
       if (sentAt > c.lastReadTs) c.unread++;
       // the first message of a new request brings the hidden "Message Requests" banner back
@@ -1516,6 +1630,68 @@ export class SessionClient {
     if (this.shouldAutoDownload(c, msg)) for (const a of attachments) void this.downloadAttachment(msg.id, a.id);
   }
 
+  /** @internal a message of a community, new here (client/communities.ts); `initial`: fetched when joining */
+  receiveCommunityMessage(roomId: string, msg: Message, initial: boolean) {
+    const c = this.convos.get(roomId);
+    if (!c || this.findMessage(roomId, msg.author, msg.sentAt)) return;
+    c.lastActivity = Math.max(c.lastActivity, msg.sentAt);
+    this.insertMessage(msg);
+    if (!msg.outgoing && msg.sentAt > c.lastReadTs) {
+      c.unread++;
+      if (!initial) this.maybeNotify(c, msg);
+    }
+    // ours (from another device): read up to it (session-desktop markConvoAsReadIfOutgoingMessage)
+    if (msg.outgoing && msg.sentAt > c.lastReadTs) {
+      c.lastReadTs = msg.sentAt;
+      this.recomputeUnread(c);
+    }
+    this.touchConvo(c);
+    // (session-desktop: attachments in communities are always trusted)
+    for (const a of msg.attachments) void this.downloadAttachment(msg.id, a.id);
+  }
+
+  /** @internal a message removed entirely (a community message deleted on the server) */
+  dropMessage(m: Message) {
+    const list = this.messages.get(m.convoId);
+    if (!list) return;
+    const i = list.indexOf(m);
+    if (i < 0) return;
+    list.splice(i, 1);
+    for (const a of m.attachments) void this.vault.delete(`att:${a.id}`).catch(() => undefined);
+    this.touchMessages(m.convoId);
+    const c = this.convos.get(m.convoId);
+    if (c && !m.outgoing && m.sentAt > c.lastReadTs) {
+      this.recomputeUnread(c);
+      this.touchConvo(c);
+    }
+  }
+
+  /** @internal a message's time changed (a community message has the server's time once posted) */
+  moveMessage(m: Message, sentAt: number) {
+    if (m.sentAt === sentAt) return;
+    const list = this.messages.get(m.convoId);
+    const i = list ? list.indexOf(m) : -1;
+    m.sentAt = sentAt;
+    if (!list || i < 0) return;
+    list.splice(i, 1);
+    this.insertMessage(m);
+  }
+
+  /** @internal a conversation's picture, from its bytes (a community's room image), or none */
+  async setConvoPicture(convoId: string, pic: { url: string; data: Uint8Array } | null) {
+    const c = this.convos.get(convoId);
+    if (!c) return;
+    if (pic) {
+      await this.vault.putBytes(`avatar:${convoId}`, pic.data);
+      c.avatar = { url: pic.url, key: new Uint8Array(0), localId: `avatar:${convoId}`, contentType: sniffMime(pic.data, 'image/webp'), state: 'ready' };
+    } else {
+      c.avatar = undefined;
+      await this.vault.delete(`avatar:${convoId}`).catch(() => undefined);
+    }
+    this.markDirty('convos');
+    this.emit();
+  }
+
   /** @internal UnsendRequest received in a group */
   handleUnsendIn(convoId: string, sender: string, u: SessionProtos.IUnsendRequest) {
     if ((u.author ?? '') !== sender) return;
@@ -1526,9 +1702,9 @@ export class SessionClient {
     }
   }
 
-  /** session-desktop isTrustedForAttachmentDownload: groups, ourselves, and 1:1 chats set to "Auto Download" */
+  /** session-desktop isTrustedForAttachmentDownload: groups, communities, ourselves, and 1:1 chats set to "Auto Download" */
   isTrustedForDownload(convoId: string): boolean {
-    if (isGroupId(convoId) || convoId === this.sessionId) return true;
+    if (isGroupId(convoId) || isCommunityId(convoId) || convoId === this.sessionId) return true;
     return !!this.convos.get(convoId)?.autoDownload;
   }
 
@@ -1555,8 +1731,8 @@ export class SessionClient {
     if (level === 'none') return this.hooks.notify({ title: 'Session', body: 'New Message', convoId: c.id, account, private: true });
     if (level === 'name') return this.hooks.notify({ title: 'New Message', body: `From: ${name}`, convoId: c.id, account });
     const a = msg.attachments[0];
-    let text = (msg.body && markdownToPlain(msg.body)) || (a ? (a.flags === 1 ? 'Voice message' : a.contentType.startsWith('image/') ? 'Image' : a.contentType.startsWith('video/') ? 'Video' : a.contentType.startsWith('audio/') ? 'Audio' : 'Attachment') : '');
-    if (isGroupId(c.id)) text = `${this.authorName(msg.author)}: ${text}`;
+    let text = (msg.body && this.withMentionNames(markdownToPlain(msg.body))) || (a ? (a.flags === 1 ? 'Voice message' : a.contentType.startsWith('image/') ? 'Image' : a.contentType.startsWith('video/') ? 'Video' : a.contentType.startsWith('audio/') ? 'Audio' : 'Attachment') : '');
+    if (isGroupId(c.id) || isCommunityId(c.id)) text = `${this.authorName(msg.author)}: ${text}`;
     this.hooks.notify({ title: name, body: text, convoId: c.id, account });
   }
 
@@ -1639,26 +1815,32 @@ export class SessionClient {
     const p = (async () => {
       const msg = this.findMessageById(messageId);
       const att = msg?.attachments.find(a => a.id === attachmentId);
-      if (!msg || !att || att.local || !att.url || !att.key) return;
+      const community = !!msg && isCommunityId(msg.convoId);
+      if (!msg || !att || att.local || !att.url || (!att.key && !community)) return;
       att.state = 'downloading';
       att.error = undefined;
       this.emit();
       try {
-        const enc = await downloadFromFileServer(this.net, att.url);
-        const parsed = parseFileUrl(att.url);
         let data: Uint8Array;
-        if (att.key.length === 32 || parsed?.deterministic) {
-          data = attachmentDecrypt(enc, att.key);
+        if (community) {
+          // files of communities are not encrypted (they are public)
+          data = await this.communities.downloadFile(msg.convoId, att.url, att.size || null);
         } else {
-          data = await legacyDecryptAttachment(enc, att.key, att.digest ?? null);
+          const enc = await downloadFromFileServer(this.net, att.url);
+          const parsed = parseFileUrl(att.url);
+          if (att.key!.length === 32 || parsed?.deterministic) {
+            data = attachmentDecrypt(enc, att.key!);
+          } else {
+            data = await legacyDecryptAttachment(enc, att.key!, att.digest ?? null);
+          }
+          data = unpadToSize(data, att.size || null);
         }
-        data = unpadToSize(data, att.size || null);
         await this.vault.putBytes(`att:${att.id}`, data);
         att.local = true;
         att.state = 'ready';
         if (!att.size) att.size = data.length;
       } catch (e) {
-        att.state = e instanceof FileNotFoundError ? 'expired' : 'failed';
+        att.state = e instanceof FileNotFoundError || e instanceof CommunityFileGoneError ? 'expired' : 'failed';
         att.error = (e as Error).message;
         this.log('warn', `attachment download failed: ${att.error}`);
       }
@@ -1726,14 +1908,24 @@ export class SessionClient {
     return c;
   }
 
-  async sendMessage(convoId: string, opts: { body?: string; files?: Array<OutgoingFile>; quote?: { id: number; author: string } | null }): Promise<Message> {
-    const body = (opts.body ?? '').trim();
-    const files = opts.files ?? [];
-    if (!body && !files.length) throw new Error('Nothing to send');
+  async sendMessage(
+    convoId: string,
+    opts: { body?: string; files?: Array<OutgoingFile>; quote?: { id: number; author: string } | null; communityInvite?: { url: string; name: string } }
+  ): Promise<Message> {
+    const invite = opts.communityInvite;
+    const body = invite ? '' : (opts.body ?? '').trim();
+    const files = invite ? [] : (opts.files ?? []);
+    if (!body && !files.length && !invite) throw new Error('Nothing to send');
+    if (invite && !isSessionId(convoId)) throw new Error('Community invitations are sent to people');
     if (body.length > 2000) throw new Error('Messages are limited to 2000 characters');
     const c = this.getOrCreateConvo(convoId);
     if (c.blocked) throw new Error('Unblock this contact to send a message');
-    if (isGroupId(convoId)) {
+    if (isCommunityId(convoId)) {
+      const r = this.communities.get(convoId);
+      if (!r) throw new Error('You are not a member of this community');
+      if (!r.write) throw new Error("You don't have write permissions in this community");
+      if (files.length && !r.upload) throw new Error('You cannot send attachments in this community');
+    } else if (isGroupId(convoId)) {
       const g = this.groups.get(convoId);
       if (!g) throw new Error('Unknown group');
       if (g.kicked || g.destroyed) throw new Error('You can no longer send messages to this group');
@@ -1752,14 +1944,15 @@ export class SessionClient {
     const msg: Message = {
       id: uuid(),
       convoId,
-      author: this.sessionId,
+      author: this.meIn(convoId),
       outgoing: true,
       sentAt,
       receivedAt: Date.now(),
-      kind: 'visible',
+      kind: invite ? 'community-invite' : 'visible',
       body: body || undefined,
       attachments: [],
-      quote: opts.quote ?? undefined,
+      quote: invite ? undefined : (opts.quote ?? undefined),
+      invite: invite ? { name: invite.name, url: invite.url } : undefined,
       status: 'sending',
       expirationMode: c.expirationMode !== 'off' ? c.expirationMode : undefined,
       expirationSeconds: c.expirationMode !== 'off' ? c.expirationSeconds : undefined,
@@ -1792,8 +1985,23 @@ export class SessionClient {
     this.insertMessage(msg);
     this.touchConvo(c);
     this.emit();
-    void this.dispatch(msg, acceptsRequest);
+    if (isCommunityId(convoId)) void this.dispatchCommunity(msg);
+    else void this.dispatch(msg, acceptsRequest);
     return msg;
+  }
+
+  /**
+   * Invites people to a community (session-desktop submitForOpenGroup): to each, a message with the
+   * community's full URL and name.
+   */
+  async inviteToCommunity(roomId: string, people: Array<string>) {
+    const url = this.communities.url(roomId);
+    if (!url) throw new Error('You are not a member of this community');
+    const name = this.displayName(roomId);
+    for (const id of people) {
+      if (!isSessionId(id) || id === this.sessionId || this.convos.get(id)?.blocked) continue;
+      await this.sendMessage(id, { communityInvite: { url, name } });
+    }
   }
 
   async resend(messageId: string) {
@@ -1802,7 +2010,21 @@ export class SessionClient {
     msg.status = 'sending';
     msg.error = undefined;
     this.emit();
-    await this.dispatch(msg, false);
+    if (isCommunityId(msg.convoId)) await this.dispatchCommunity(msg);
+    else await this.dispatch(msg, false);
+  }
+
+  /** a post to a community: its files are uploaded to the room, then it is posted (session-desktop sendToOpenGroupV2) */
+  private async dispatchCommunity(msg: Message) {
+    try {
+      await this.communities.send(msg);
+    } catch (e) {
+      msg.status = 'failed';
+      msg.error = (e as Error).message;
+      for (const a of msg.attachments) if (a.state === 'uploading') a.state = 'failed';
+    }
+    this.touchMessages(msg.convoId);
+    this.emit();
   }
 
   private async uploadAttachments(msg: Message): Promise<Array<M.OutgoingPointer>> {
@@ -1846,6 +2068,7 @@ export class SessionClient {
       this.touchMessages(msg.convoId);
       const expiration = { mode: msg.expirationMode ?? 'off', seconds: msg.expirationSeconds ?? 0 } as { mode: ExpirationMode; seconds: number };
       const ttl = this.ttlFor(expiration.mode, expiration.seconds);
+      const communityInvite = msg.kind === 'community-invite' && msg.invite?.url ? { url: msg.invite.url, name: msg.invite.name } : null;
       if (isGroupId(msg.convoId)) {
         const content = M.visibleMessage({
           sentAt: msg.sentAt,
@@ -1854,6 +2077,7 @@ export class SessionClient {
           quote: msg.quote,
           profile: this.outgoingProfile(),
           expiration,
+          communityInvite,
         });
         msg.hash = await this.groups.sendContent(msg.convoId, content, msg.sentAt, ttl);
         msg.status = 'sent';
@@ -1872,6 +2096,7 @@ export class SessionClient {
         profile: null,
         syncTarget: msg.convoId,
         expiration,
+        communityInvite,
       });
       if (!isNts) {
         const content = M.visibleMessage({
@@ -1881,6 +2106,7 @@ export class SessionClient {
           quote: msg.quote,
           profile: this.outgoingProfile(),
           expiration,
+          communityInvite,
         });
         await this.storeTo(msg.convoId, encodeFor1o1(content, this.id, msg.sentAt, msg.convoId), ttl);
         msg.status = 'sent';
@@ -1993,12 +2219,23 @@ export class SessionClient {
   canSendAttachments(convoId: string): boolean {
     const c = this.convos.get(convoId);
     if (!c || c.blocked) return false;
+    if (isCommunityId(convoId)) {
+      const r = this.communities.get(convoId);
+      return !!r && r.write && r.upload;
+    }
     if (isGroupId(convoId) || convoId === this.sessionId) return true;
     return c.approvedMe;
   }
 
-  /** No reactions in message requests (session-desktop hasReactions). */
+  /** Messages can be posted (in communities: with the write permission of the room). */
+  canWrite(convoId: string): boolean {
+    if (isCommunityId(convoId)) return !!this.communities.get(convoId)?.write;
+    return true;
+  }
+
+  /** No reactions in message requests (session-desktop hasReactions); in communities if the server has them. */
   canReact(convoId: string): boolean {
+    if (isCommunityId(convoId)) return this.communities.canReact(convoId);
     if (isGroupId(convoId) || convoId === this.sessionId) return true;
     return !!this.convos.get(convoId)?.approved;
   }
@@ -2064,10 +2301,19 @@ export class SessionClient {
     this.emit();
   }
 
+  /** Leave Community (session-desktop deleteCommunity): its messages go, and it is removed from our other devices. */
+  async leaveCommunity(convoId: string) {
+    await this.communities.leave(convoId);
+  }
+
   /** Delete Conversation (session-desktop delete1o1 justHidePrivate): hidden and emptied, the contact stays. */
   deleteConversation(convoId: string) {
     const c = this.convos.get(convoId);
     if (!c) return;
+    if (isCommunityId(convoId)) {
+      void this.leaveCommunity(convoId);
+      return;
+    }
     if (convoId !== this.sessionId) void this.removeFromOurSwarm(this.swarmHashesOf(convoId));
     this.clearMessagesLocal(convoId);
     c.hidden = convoId !== this.sessionId;
@@ -2148,13 +2394,19 @@ export class SessionClient {
   /** Deletes one of our messages for everyone (UnsendRequest), and our swarm copy. */
   canDeleteForEveryone(messageId: string): boolean {
     const msg = this.findMessageById(messageId);
-    if (!msg || msg.deleted || msg.kind !== 'visible') return false;
+    if (!msg || msg.deleted || (msg.kind !== 'visible' && msg.kind !== 'community-invite')) return false;
+    if (isCommunityId(msg.convoId)) return this.communities.canDelete(msg);
+    if (msg.kind !== 'visible') return false;
     if (isGroupId(msg.convoId)) return this.groups.canDeleteForEveryone(msg);
     return msg.outgoing;
   }
 
   async deleteForEveryone(messageId: string) {
     const msg = this.findMessageById(messageId);
+    if (msg && isCommunityId(msg.convoId)) {
+      await this.communities.deleteMessage(msg);
+      return;
+    }
     if (msg && isGroupId(msg.convoId)) {
       await this.groups.deleteForEveryone(msg);
       return;
@@ -2177,7 +2429,16 @@ export class SessionClient {
   async react(messageId: string, emoji: string) {
     const msg = this.findMessageById(messageId);
     if (!msg) return;
+    if (isCommunityId(msg.convoId)) {
+      if (!this.canReact(msg.convoId)) throw new Error('This community does not have reactions');
+      if (this.reactionRateLimited()) throw new Error("Slow down! You've sent too many emoji reacts. Try again soon");
+      const mine = (msg.reactions?.[emoji] ?? []).includes(this.meIn(msg.convoId));
+      if (!mine) this.usedEmoji(emoji, true);
+      await this.communities.react(msg, emoji, mine);
+      return;
+    }
     if (!this.canReact(msg.convoId)) throw new Error('Accept the message request to react to messages');
+    if (this.reactionRateLimited()) throw new Error("Slow down! You've sent too many emoji reacts. Try again soon");
     const mine = (msg.reactions?.[emoji] ?? []).includes(this.sessionId);
     if (!mine) this.usedEmoji(emoji, true);
     const sentAt = await this.networkNow();
@@ -2203,6 +2464,17 @@ export class SessionClient {
     await this.storeTo(this.sessionId, encodeFor1o1(sync, this.id, sentAt, this.sessionId), TTL.CONTENT).catch(() => undefined);
   }
 
+  private reactionTimes: Array<number> = [];
+
+  /** session-desktop Reactions.hitRateLimit: at most 20 reactions a minute */
+  private reactionRateLimited(): boolean {
+    const now = Date.now();
+    this.reactionTimes = this.reactionTimes.filter(t => now - t < 60_000);
+    if (this.reactionTimes.length >= 20) return true;
+    this.reactionTimes.push(now);
+    return false;
+  }
+
   /**
    * An emoji was used: it goes first in the emoji picker, and for a reaction also in the reactions
    * offered first (session-desktop updateRecentReactions: the last 6).
@@ -2216,11 +2488,14 @@ export class SessionClient {
 
   /** Which disappearing modes a conversation supports (same rules as session-desktop). */
   expirationModes(convoId: string): Array<ExpirationMode> {
+    if (isCommunityId(convoId)) return ['off'];
     if (isGroupId(convoId) || convoId === this.sessionId) return ['off', 'deleteAfterSend'];
     return ['off', 'deleteAfterRead', 'deleteAfterSend'];
   }
 
   canChangeExpiration(convoId: string): boolean {
+    // (communities have no disappearing messages)
+    if (isCommunityId(convoId)) return false;
     if (isGroupId(convoId)) return this.groups.isAdmin(convoId) && !this.isIncomingRequest(convoId);
     // session-desktop setDisappearingMessagesByConvoId: not while a message request is pending
     if (this.convos.get(convoId)?.blocked) return false;
@@ -2228,6 +2503,7 @@ export class SessionClient {
   }
 
   async setExpiration(convoId: string, mode: ExpirationMode, seconds: number) {
+    if (isCommunityId(convoId)) throw new Error('Communities do not have disappearing messages');
     if (!this.expirationModes(convoId).includes(mode)) throw new Error('This conversation does not support that disappearing mode');
     if (!isGroupId(convoId) && !this.canChangeExpiration(convoId)) throw new Error('Disappearing messages can be set once the message request is accepted');
     if (isGroupId(convoId)) {
@@ -2272,7 +2548,7 @@ export class SessionClient {
       files.push({ data, contentType: a.contentType, fileName: a.fileName, width: a.width, height: a.height, durationMs: a.durationMs, voice: a.flags === 1 });
     }
     for (const t of targets) {
-      if (!isGroupId(t)) this.startConversation(t);
+      if (isSessionId(t)) this.startConversation(t);
       await this.sendMessage(t, { body: msg.body, files });
     }
   }
@@ -2316,7 +2592,7 @@ export class SessionClient {
         .swarmBatch(this.sessionId, () => [expireRequest(this.id, shorten.map(x => x.hash), expiry, 'shorten')])
         .catch(e => this.log('warn', `swarm expiry update failed: ${e.message}`));
     }
-    if (toReceipt.length && this.settings.readReceipts && !this.isIncomingRequest(convoId) && !c.blocked && convoId !== this.sessionId && !isGroupId(convoId) && !this.restoring) {
+    if (toReceipt.length && this.settings.readReceipts && !this.isIncomingRequest(convoId) && !c.blocked && convoId !== this.sessionId && isSessionId(convoId) && !this.restoring) {
       void (async () => {
         const sentAt = await this.networkNow();
         await this.storeTo(convoId, encodeFor1o1(M.readReceipt(sentAt, toReceipt), this.id, sentAt, convoId), TTL.CONTENT);
@@ -2326,7 +2602,7 @@ export class SessionClient {
 
   /** Called by the composer on input; throttled typing indicators (only if enabled). */
   userTyping(convoId: string, typing: boolean) {
-    if (!this.settings.typingIndicators || convoId === this.sessionId || isGroupId(convoId)) return;
+    if (!this.settings.typingIndicators || convoId === this.sessionId || !isSessionId(convoId)) return;
     const c = this.convos.get(convoId);
     if (!c?.approved) return;
     const last = this.lastTypingSent.get(convoId) ?? 0;
@@ -2425,7 +2701,7 @@ export class SessionClient {
       this.clearMessagesLocal(c.id);
       c.draft = undefined;
       c.markedUnread = false;
-      if (!isGroupId(c.id)) c.hidden = true;
+      if (!isGroupId(c.id) && !isCommunityId(c.id)) c.hidden = true;
       this.touchConvo(c);
     }
     this.typing.clear();
@@ -2462,7 +2738,8 @@ export class SessionClient {
 
   /** @internal every vault record this account can have (to remove it from this browser) */
   recordKeys(): Array<string> {
-    const keys = new Set(['account', 'settings', 'convos', 'net', 'poll', 'configs', 'groups', 'avatar:me']);
+    const keys = new Set(['account', 'settings', 'convos', 'net', 'poll', 'configs', 'groups', 'communities', 'community-profiles', 'avatar:me']);
+    for (const k of this.communities.recordKeys()) keys.add(k);
     for (const id of new Set([...this.convos.keys(), ...this.messages.keys()])) {
       keys.add(`msgs:${id}`);
       keys.add(`avatar:${id}`);
@@ -2474,6 +2751,7 @@ export class SessionClient {
   /** @internal forgets this client without writing anything more (its records were deleted) */
   discard() {
     this.stopped = true;
+    this.communities.stop();
     for (const t of [this.pollTimer, this.flushTimer, this.pushTimer, this.configSyncTimer]) if (t) clearTimeout(t);
     if (this.tickTimer) clearInterval(this.tickTimer);
     this.dirty.clear();
@@ -2562,8 +2840,19 @@ export class SessionClient {
     this.emit();
   }
 
-  /** @internal removes a 1:1 conversation and the contact entirely */
+  /** @internal removes a 1:1 conversation and the contact entirely (or a community's conversation, once left) */
   forgetConversation(convoId: string) {
+    if (isCommunityId(convoId)) {
+      for (const m of this.messages.get(convoId) ?? []) for (const a of m.attachments) void this.vault.delete(`att:${a.id}`).catch(() => undefined);
+      this.convos.delete(convoId);
+      this.messages.delete(convoId);
+      this.touchMessages(convoId);
+      this.markDirty('convos');
+      void this.vault.delete(`avatar:${convoId}`).catch(() => undefined);
+      if (this.openConvo === convoId) this.openConvo = null;
+      this.emit();
+      return;
+    }
     if (!isSessionId(convoId) || convoId === this.sessionId || !this.convos.has(convoId)) return;
     for (const m of this.messages.get(convoId) ?? []) for (const a of m.attachments) void this.vault.delete(`att:${a.id}`).catch(() => undefined);
     this.convos.delete(convoId);

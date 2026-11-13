@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'preact/hooks';
+import { useEffect, useMemo, useState } from 'preact/hooks';
 import type { ComponentChild } from 'preact';
 import type { SessionClient } from '../client/client';
 import type { ExpirationMode, Message } from '../client/types';
@@ -7,8 +7,11 @@ import type { GroupMember } from '../core/groups';
 import { isSessionId } from '../core/keys';
 import { prepareAvatar } from '../client/media';
 import { Avatar, Confirm, Modal, QrCode, Spinner, Toggle, confirmDialog, toast, passwordStrength } from './components';
-import { useClient } from './hooks';
-import { conversationActions, showNicknameDialog, showUnblockDialog } from './actions';
+import { useCachedUrl, useClient } from './hooks';
+import { communityErrorText, conversationActions, showNicknameDialog, showUnblockDialog } from './actions';
+import { isCommunityId } from '../core/sogs';
+import type { DefaultRoom } from '../client/communities';
+import { sniffMime } from '../client/media';
 import { t, tStripped } from './strings';
 import {
   Bell,
@@ -119,6 +122,181 @@ export function NewConversationDialog(props: { client: SessionClient; onClose: (
   );
 }
 
+// ------------------------------------------------------------------------------- communities
+
+/** session-desktop OverlayCommunity: a community's URL, or one of Session's own communities */
+export function JoinCommunityDialog(props: { client: SessionClient; onClose: () => void; onOpen: (id: string) => void }) {
+  const { client } = props;
+  const [value, setValue] = useState('');
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [rooms, setRooms] = useState<Array<DefaultRoom> | null | 'failed'>(null);
+  useEffect(() => {
+    let alive = true;
+    void client.communities
+      .defaultRooms()
+      .then(r => alive && setRooms(r))
+      .catch(() => alive && setRooms('failed'));
+    return () => {
+      alive = false;
+    };
+  }, []);
+  const join = async (url: string, key: string) => {
+    setError(null);
+    setBusy(key);
+    try {
+      const id = await client.communities.join(url);
+      toast(tStripped('communityJoined'));
+      props.onOpen(id);
+    } catch (e) {
+      setError(communityErrorText(e));
+      setBusy(null);
+    }
+  };
+  return (
+    <Modal title={tStripped('communityJoin')} onClose={props.onClose}>
+      <form
+        onSubmit={e => {
+          e.preventDefault();
+          if (value.trim() && !busy) void join(value.trim(), 'url');
+        }}
+      >
+        <textarea
+          class="input mono"
+          rows={3}
+          placeholder={tStripped('communityEnterUrl')}
+          value={value}
+          onInput={e => {
+            setValue((e.target as HTMLTextAreaElement).value);
+            setError(null);
+          }}
+          onKeyDown={e => {
+            if (e.key === 'Enter' && !e.shiftKey) {
+              e.preventDefault();
+              if (value.trim() && !busy) void join(value.trim(), 'url');
+            }
+          }}
+          autoFocus
+          spellcheck={false}
+          data-testid="join-community-input"
+        />
+        {error && (
+          <div class="error-text" data-testid="join-community-error">
+            {error}
+          </div>
+        )}
+        <div class="row-end">
+          <button class="btn primary" disabled={!value.trim() || !!busy} data-testid="join-community-button">
+            {busy === 'url' ? <Spinner small /> : tStripped('join')}
+          </button>
+        </div>
+      </form>
+      <h3 class="muted small section-title">{tStripped('communityJoinOfficial')}</h3>
+      <div class="room-list" data-testid="default-communities">
+        {rooms === null && <Spinner small />}
+        {rooms === 'failed' && <p class="muted small">{tStripped('communityErrorDescription')}</p>}
+        {Array.isArray(rooms) &&
+          rooms.map(r => (
+            <button key={r.token} class="room-row" disabled={!!busy} onClick={() => void join(r.url, r.token)} data-testid={`default-community-${r.token}`}>
+              <RoomImage client={client} room={r} />
+              <span class="grow">
+                <span class="room-name">{r.name}</span>
+                {r.activeUsers !== undefined && <span class="muted small block">{tStripped(r.activeUsers === 1 ? 'membersActiveOne' : 'membersActiveOther', { count: r.activeUsers })}</span>}
+              </span>
+              {busy === r.token && <Spinner small />}
+            </button>
+          ))}
+      </div>
+    </Modal>
+  );
+}
+
+function RoomImage(props: { client: SessionClient; room: DefaultRoom }) {
+  const { client, room } = props;
+  const [type, setType] = useState('image/webp');
+  const url = useCachedUrl(
+    room.imageId !== undefined ? `room-image:${room.token}:${room.imageId}` : null,
+    async () => {
+      const data = await client.communities.defaultRoomImage(room.token, room.imageId!);
+      if (data) setType(sniffMime(data, 'image/webp'));
+      return data;
+    },
+    type
+  );
+  return (
+    <span class="avatar" style={{ width: '40px', height: '40px', fontSize: '16px' }} aria-hidden="true">
+      {url ? <img src={url} alt="" draggable={false} /> : <span class="avatar-fallback">{room.name.slice(0, 1).toUpperCase()}</span>}
+    </span>
+  );
+}
+
+/** session-desktop InviteContactsDialog for a community: an invitation to each one picked */
+export function InviteToCommunityDialog(props: { client: SessionClient; convoId: string; onClose: () => void }) {
+  const { client, convoId } = props;
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [busy, setBusy] = useState(false);
+  return (
+    <Modal title={tStripped('membersInvite')} onClose={props.onClose}>
+      <MemberPicker
+        client={client}
+        selected={selected}
+        onToggle={id => {
+          const s2 = new Set(selected);
+          if (s2.has(id)) s2.delete(id);
+          else s2.add(id);
+          setSelected(s2);
+        }}
+      />
+      <div class="row-end">
+        <button
+          class="btn primary"
+          disabled={!selected.size || busy}
+          data-testid="invite-contacts-button"
+          onClick={async () => {
+            setBusy(true);
+            try {
+              await client.inviteToCommunity(convoId, [...selected]);
+              toast(tStripped('groupInviteSent'));
+              props.onClose();
+            } catch (e) {
+              toast((e as Error).message, 'error');
+              setBusy(false);
+            }
+          }}
+        >
+          {busy ? <Spinner small /> : tStripped('membersInviteTitle')}
+        </button>
+      </div>
+    </Modal>
+  );
+}
+
+/** a community's details in its settings: members, description, its URL, our blinded ID there */
+function CommunitySettings(props: { client: SessionClient; convoId: string }) {
+  const { client, convoId } = props;
+  const r = client.communities.get(convoId);
+  const url = client.communities.url(convoId);
+  if (!r || !url) return null;
+  const me = client.communities.ourId(r);
+  const role = client.communities.role(convoId, me);
+  return (
+    <section class="settings-section" data-testid="community-settings">
+      {r.activeUsers !== undefined && <p class="muted small center-text">{tStripped(r.activeUsers === 1 ? 'membersActiveOne' : 'membersActiveOther', { count: r.activeUsers })}</p>}
+      {r.description && <p class="community-description selectable">{r.description}</p>}
+      <h3 class="small">{tStripped('communityUrl')}</h3>
+      <button class="mono small break link-btn with-icon" title={tStripped('communityUrlCopy')} onClick={() => void copyText(url).then(() => toast(tStripped('copied')))} data-testid="community-url">
+        {url} <Copy size={14} />
+      </button>
+      <h3 class="small">Your Blinded ID{role ? ` (${tStripped(role === 'admin' ? 'admin' : 'moderator')})` : ''}</h3>
+      <p class="muted small">{tStripped('communityModOtherBlindedId')}</p>
+      <button class="mono small break link-btn with-icon" title="Copy" onClick={() => void copyText(me).then(() => toast(tStripped('copied')))}>
+        {me} <Copy size={14} />
+      </button>
+      {!r.write && <p class="muted small">{tStripped('permissionsWriteCommunity')}</p>}
+    </section>
+  );
+}
+
 // ------------------------------------------------------------------------------------ groups
 
 function MemberPicker(props: { client: SessionClient; selected: Set<string>; onToggle: (id: string) => void; exclude?: Set<string> }) {
@@ -222,6 +400,8 @@ export function ForwardDialog(props: { client: SessionClient; message: Message; 
   const targets = client
     .conversationList()
     .filter(c => !(isGroup(c.id) && (client.groups.get(c.id)?.kicked || client.groups.get(c.id)?.destroyed)))
+    // (read-only communities)
+    .filter(c => client.canWrite(c.id))
     // media cannot be sent to someone who has not accepted our message request yet
     .filter(c => !hasFiles || client.canSendAttachments(c.id))
     .filter(c => !q || client.displayName(c.id).toLowerCase().includes(q.toLowerCase()));
@@ -603,7 +783,25 @@ function GroupSettings(props: { client: SessionClient; groupId: string }) {
 }
 
 /** actions listed in the settings panel itself (the rest is shown above it) */
-const PANEL_ACTIONS = ['accept', 'unblock', 'block', 'show-nts', 'hide-nts', 'clear-messages', 'delete-conversation', 'delete-contact', 'decline', 'decline-block', 'leave-group', 'delete-group'];
+const PANEL_ACTIONS = [
+  'accept',
+  'unblock',
+  'block',
+  'show-nts',
+  'hide-nts',
+  'invite',
+  'copy-url',
+  'ban',
+  'unban',
+  'clear-messages',
+  'delete-conversation',
+  'delete-contact',
+  'decline',
+  'decline-block',
+  'leave-group',
+  'delete-group',
+  'leave-community',
+];
 
 export function ConversationSettings(props: { client: SessionClient; convoId: string; onClose: () => void; onClosed: () => void }) {
   const { client, convoId } = props;
@@ -611,6 +809,7 @@ export function ConversationSettings(props: { client: SessionClient; convoId: st
   const convo = client.convos.get(convoId);
   if (!convo) return null;
   const group = isGroup(convoId);
+  const community = isCommunityId(convoId);
   const nts = convoId === client.sessionId;
   const name = client.displayName(convoId);
   const gone = () => {
@@ -620,7 +819,7 @@ export function ConversationSettings(props: { client: SessionClient; convoId: st
   const actions = conversationActions(client, convoId, { onGone: gone });
   const pin = actions.find(a => a.key === 'pin');
   const panelActions = actions.filter(a => PANEL_ACTIONS.includes(a.key));
-  const canNickname = !group && !nts && client.isFriend(convoId);
+  const canNickname = !group && !community && !nts && client.isFriend(convoId);
   return (
     <Modal title="Conversation Settings" onClose={props.onClose} wide class="side">
       <div class="profile-head">
@@ -633,15 +832,16 @@ export function ConversationSettings(props: { client: SessionClient; convoId: st
             </button>
           )}
         </div>
-        {!group && !nts && (
+        {!group && !community && !nts && (
           <button class="mono small break link-btn with-icon" title="Copy Account ID" onClick={() => void copyText(convoId).then(() => toast('Copied'))}>
             {convoId} <Copy size={14} />
           </button>
         )}
       </div>
       {group && <GroupSettings client={client} groupId={convoId} />}
+      {community && <CommunitySettings client={client} convoId={convoId} />}
       <DisappearingSettings client={client} convoId={convoId} />
-      {!group && !nts && (
+      {!group && !community && !nts && (
         <section class="settings-section">
           <Toggle
             label="Auto-download Attachments"

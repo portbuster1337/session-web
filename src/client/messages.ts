@@ -57,19 +57,25 @@ export function visibleMessage(opts: {
   profile: OutgoingProfile | null;
   syncTarget?: string;
   expiration: { mode: ExpirationMode; seconds: number };
+  /** communities: we take no message requests from their members (session-desktop OpenGroupVisibleMessage) */
+  blocksCommunityMessageRequests?: boolean;
+  /** an invitation to a community (session-desktop submitForOpenGroup: its full URL, and its name) */
+  communityInvite?: { url: string; name: string } | null;
 }): Uint8Array {
   const data: SessionProtos.IDataMessage = {
     ...profileFields(opts.profile),
   };
+  if (opts.blocksCommunityMessageRequests !== undefined) data.blocksCommunityMessageRequests = opts.blocksCommunityMessageRequests;
   if (opts.body) data.body = opts.body;
   data.attachments = (opts.attachments ?? []).map(a => {
     const p: SessionProtos.IAttachmentPointer = {
       id: a.deprecatedId,
       contentType: a.contentType,
-      key: a.key,
       size: a.size,
       url: a.url,
     };
+    // (files in communities are not encrypted: no key)
+    if (a.key.length) p.key = a.key;
     if (a.digest?.length) p.digest = a.digest;
     if (a.fileName) p.fileName = a.fileName;
     if (a.flags) p.flags = a.flags;
@@ -79,6 +85,7 @@ export function visibleMessage(opts: {
     return p;
   });
   if (opts.quote) data.quote = { id: opts.quote.id, author: opts.quote.author };
+  if (opts.communityInvite) data.openGroupInvitation = { url: opts.communityInvite.url, name: opts.communityInvite.name };
   if (opts.reaction) {
     data.reaction = {
       id: opts.reaction.id,

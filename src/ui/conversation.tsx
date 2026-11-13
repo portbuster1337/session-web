@@ -13,6 +13,7 @@ import { acceptRequest, showDeclineDialog, showUnblockDialog } from './actions';
 import { previewText } from './systemText';
 import { t, tStripped } from './strings';
 import { formatBytes, formatDay, isGroup } from './util';
+import { isCommunityId } from '../core/sogs';
 import { ArrowLeft, EllipsisVertical, FileText, Mic, Paperclip, SendHorizontal, Smile, Timer, Trash2, X } from './icons';
 
 export function ConversationView(props: { client: SessionClient; convoId: string; onBack: () => void; onClosed: () => void }) {
@@ -21,6 +22,8 @@ export function ConversationView(props: { client: SessionClient; convoId: string
   const convo = client.convos.get(convoId)!;
   const msgs = client.getMessages(convoId);
   const group = isGroup(convoId);
+  const community = isCommunityId(convoId);
+  const room = community ? client.communities.get(convoId) : undefined;
   const gInfo = group ? client.groups.describe(convoId) : null;
   const [showSettings, setShowSettings] = useState(false);
   const [quote, setQuote] = useState<Message | null>(null);
@@ -57,7 +60,11 @@ export function ConversationView(props: { client: SessionClient; convoId: string
   const showSubtitle = !incoming && !outgoing && !blocked;
   const subtitle = !showSubtitle
     ? ''
-    : group
+    : community
+      ? room?.activeUsers !== undefined
+        ? tStripped(room.activeUsers === 1 ? 'membersActiveOne' : 'membersActiveOther', { count: room.activeUsers })
+        : ''
+      : group
       ? `${gInfo?.members ?? 0} member${gInfo?.members === 1 ? '' : 's'}${gInfo?.admin ? ' · you are an admin' : ''}`
       : client.isTyping(convoId)
         ? 'typing…'
@@ -66,6 +73,8 @@ export function ConversationView(props: { client: SessionClient; convoId: string
           : '';
   const canWrite = !(gInfo && (gInfo.kicked || gInfo.destroyed));
   const canAttach = client.canSendAttachments(convoId);
+  // a community without the write permission: the composer stays, disabled (session-desktop permissionsWriteCommunity)
+  const readOnly = community && !client.canWrite(convoId);
 
   // every photo and video of the conversation, in order (also those still downloading), except
   // those of messages whose media is only downloaded after "Click to download media"
@@ -83,7 +92,7 @@ export function ConversationView(props: { client: SessionClient; convoId: string
     <section
       class={`conversation ${dragging ? 'dragging' : ''}`}
       onDragOver={e => {
-        if (!canWrite || blocked) return;
+        if (!canWrite || blocked || readOnly) return;
         e.preventDefault();
         setDragging(true);
       }}
@@ -93,7 +102,7 @@ export function ConversationView(props: { client: SessionClient; convoId: string
       onDrop={e => {
         e.preventDefault();
         setDragging(false);
-        if (!canWrite || blocked) return;
+        if (!canWrite || blocked || readOnly) return;
         const files = [...(e.dataTransfer?.files ?? [])];
         if (files.length) composerRef.current?.addFiles(files);
       }}
@@ -146,7 +155,7 @@ export function ConversationView(props: { client: SessionClient; convoId: string
                   client={client}
                   message={m}
                   grouped={grouped}
-                  showAuthor={group && !m.outgoing}
+                  showAuthor={(group || community) && !m.outgoing}
                   onReply={() => setQuote(m)}
                   onForward={() => setForward(m)}
                   onOpenMedia={att => {
@@ -197,6 +206,7 @@ export function ConversationView(props: { client: SessionClient; convoId: string
           quote={quote}
           onClearQuote={() => setQuote(null)}
           blocked={blocked}
+          readOnly={readOnly}
           canAttach={canAttach}
           apiRef={composerRef}
         />
@@ -240,6 +250,8 @@ function EmptyNotice(props: { client: SessionClient; convoId: string }) {
     else text = t('groupNoMessages', { group_name: name });
   } else if (convoId === client.sessionId) {
     text = t('noteToSelfEmpty');
+  } else if (isCommunityId(convoId)) {
+    text = t('conversationsEmpty', { conversation_name: name });
   } else if (client.isIncomingRequest(convoId)) {
     return null;
   } else {
@@ -307,10 +319,12 @@ function Composer(props: {
   quote: Message | null;
   onClearQuote: () => void;
   blocked: boolean;
+  readOnly?: boolean;
   canAttach: boolean;
   apiRef: { current: { addFiles: (f: Array<File>) => void } | null };
 }) {
   const { client, convoId } = props;
+  const community = isCommunityId(convoId);
   const convo = client.convos.get(convoId)!;
   const [text, setText] = useState(convo.draft ?? '');
   const [files, setFiles] = useState<Array<Pending>>([]);
@@ -321,13 +335,13 @@ function Composer(props: {
   const [emojiAt, setEmojiAt] = useState<Anchor | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const typingTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const disabled = props.blocked;
+  const disabled = props.blocked || !!props.readOnly;
 
   const addFiles = async (list: Array<File>) => {
-    if (props.blocked) return;
+    if (disabled) return;
     if (!props.canAttach) {
       // session-desktop pushNoMediaUntilApproved
-      toast(tStripped('messageRequestPendingDescription'), 'error');
+      toast(community ? 'This community does not allow attachments' : tStripped('messageRequestPendingDescription'), 'error');
       return;
     }
     for (const f of list) {
@@ -390,7 +404,7 @@ function Composer(props: {
 
   const startRecording = async () => {
     if (!props.canAttach) {
-      toast(tStripped('messageRequestDisabledToastVoiceMessages'), 'error');
+      toast(community ? 'This community does not allow attachments' : tStripped('messageRequestDisabledToastVoiceMessages'), 'error');
       return;
     }
     try {
@@ -430,13 +444,13 @@ function Composer(props: {
   };
 
   const q = props.quote;
-  const attachTitle = props.canAttach ? 'Attach photos, videos or files' : tStripped('messageRequestPendingDescription');
+  const attachTitle = props.canAttach ? 'Attach photos, videos or files' : community ? 'This community does not allow attachments' : tStripped('messageRequestPendingDescription');
   return (
     <div class="composer-wrap">
       {q && (
         <div class="quote-preview">
           <div class="grow">
-            <div class="quote-author">{q.outgoing ? 'You' : client.authorName(q.author)}</div>
+            <div class="quote-author">{q.outgoing || client.isMe(q.author) ? 'You' : client.authorName(q.author)}</div>
             <div class="quote-text">{previewText(client, q)}</div>
           </div>
           <button class="icon-btn" aria-label="Cancel reply" onClick={props.onClearQuote}>
@@ -513,7 +527,7 @@ function Composer(props: {
                 ref={inputRef}
                 class="composer-input"
                 rows={1}
-                placeholder={props.blocked ? tStripped('blockBlockedDescription') : 'Message'}
+                placeholder={props.blocked ? tStripped('blockBlockedDescription') : props.readOnly ? tStripped('permissionsWriteCommunity') : 'Message'}
                 disabled={disabled}
                 value={text}
                 maxLength={2000}

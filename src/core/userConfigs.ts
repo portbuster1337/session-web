@@ -29,6 +29,7 @@ import type { Identity } from './keys';
 import { SessionProtos, WebSocketProtos } from './proto';
 import { encryptForRecipientDeterministic } from './protocol';
 import { sodium } from './sodium';
+import { canonicalBaseUrl, canonicalRoom } from './sogs';
 
 export type UserConfigNs = 2 | 3 | 4 | 5;
 export const USER_CONFIG_NAMESPACES: ReadonlyArray<UserConfigNs> = [2, 3, 4, 5];
@@ -777,6 +778,66 @@ export function volatileEraseGroup(cfg: UserConfig, id: string): boolean {
   return cfg.update(d => (d.get('g') as BtDict | undefined)?.delete(idKey(id)));
 }
 
+// o -> base URL -> { "#": server pubkey, "R": { lower case room token -> { "r": last read, "u": unread } } }
+
+export type VolatileCommunityInfo = { base: string; room: string; pubkey: string; lastReadMs: number; unread: boolean };
+
+/** ConvoInfoVolatile::begin_communities (comm_iterator_helper): rooms come lower case (no "n" here) */
+export function volatileGetAllCommunities(cfg: UserConfig): Array<VolatileCommunityInfo> {
+  const out: Array<VolatileCommunityInfo> = [];
+  const o = cfg.data.get('o');
+  if (!(o instanceof Map)) return out;
+  for (const [base, info] of o) {
+    if (!(info instanceof Map)) continue;
+    const pk = info.get('#');
+    const rooms = info.get('R');
+    if (!(pk instanceof Uint8Array) || !(rooms instanceof Map)) continue;
+    for (const [room, e] of rooms) {
+      if (!(e instanceof Map)) continue;
+      try {
+        if (pk.length !== 32) throw new Error('Invalid pubkey: expected a 32-byte pubkey');
+        out.push({ base: canonicalBaseUrl(base), room: canonicalRoom(room), pubkey: toHex(pk), lastReadMs: int(e, 'r'), unread: int(e, 'u') !== 0 });
+      } catch {
+        continue;
+      }
+    }
+  }
+  return out;
+}
+
+/** ConvoInfoVolatileWrapper::setCommunityByFullUrl: the read position only moves forward */
+export function volatileSetCommunity(cfg: UserConfig, a: { base: string; room: string; pubkey: string }, lastReadMs: number, unread: boolean, nowMs: number): boolean {
+  const base = canonicalBaseUrl(a.base);
+  const norm = canonicalRoom(a.room);
+  if (!/^[0-9a-f]{64}$/.test(a.pubkey)) throw new Error('Invalid pubkey: expected a 32-byte pubkey');
+  return cfg.update(d => {
+    const server = subdict(subdict(d, 'o'), base);
+    const rooms = server.get('R');
+    const existing = rooms instanceof Map ? rooms.get(norm) : undefined;
+    const entry = existing instanceof Map ? existing : new Map<string, BtValue>();
+    const lastRead = Math.max(int(entry, 'r'), Math.trunc(lastReadMs));
+    // (libsession writes the server's key even when the room's entry stays empty)
+    server.set('#', fromHex(a.pubkey));
+    writeVolatileBase(entry, lastRead, unread, nowMs);
+    subdict(server, 'R').set(norm, entry);
+  });
+}
+
+/** ConvoInfoVolatile::erase(community): the server goes too once it has no rooms */
+export function volatileEraseCommunity(cfg: UserConfig, a: { base: string; room: string }): boolean {
+  const base = canonicalBaseUrl(a.base);
+  const norm = canonicalRoom(a.room);
+  return cfg.update(d => {
+    const o = d.get('o');
+    const server = o instanceof Map ? o.get(base) : undefined;
+    if (!(server instanceof Map)) return;
+    const rooms = server.get('R');
+    if (!(rooms instanceof Map) || !rooms.has(norm)) return;
+    rooms.delete(norm);
+    if (!rooms.size) (o as BtDict).delete(base);
+  });
+}
+
 /** ConvoInfoVolatile::prune_stale: entries read more than 45 days ago (and not marked unread) */
 export function volatilePruneStale(cfg: UserConfig, nowMs: number): boolean {
   const cutoff = nowMs - PRUNE_HIGH;
@@ -890,13 +951,111 @@ export function userGroupsGetAll(cfg: UserConfig): Array<GroupEntry> {
   return out;
 }
 
-/** Communities and legacy groups in the config (not supported here, but kept as they are). */
-export function userGroupsOtherCounts(cfg: UserConfig): { communities: number; legacyGroups: number } {
-  let communities = 0;
-  const o = cfg.data.get('o');
-  if (o instanceof Map) for (const v of o.values()) if (v instanceof Map && v.get('R') instanceof Map) communities += (v.get('R') as BtDict).size;
+/** Legacy groups in the config (not supported here, but kept as they are). */
+export function userGroupsOtherCounts(cfg: UserConfig): { legacyGroups: number } {
   const C = cfg.data.get('C');
-  return { communities, legacyGroups: C instanceof Map ? C.size : 0 };
+  return { legacyGroups: C instanceof Map ? C.size : 0 };
+}
+
+// -------------------------------------------------------------------- communities ("o" entries)
+//
+// o -> base URL -> { "#": server pubkey (32 bytes), "R": { lower case room token -> {
+//     "n": the token as written, "+": priority, "j": joined at, "@": notifications, "!": mute until, "i": invited } } }
+
+export type CommunityEntry = {
+  base: string;
+  /** the room token as written */
+  room: string;
+  pubkey: string;
+  priority: number;
+  joinedSeconds: number;
+  notifications: number;
+  muteUntilSeconds: number;
+};
+
+/** UserGroups::begin_communities (comm_iterator_helper): entries that cannot be read are skipped */
+export function userGroupsCommunities(cfg: UserConfig): Array<CommunityEntry> {
+  const out: Array<CommunityEntry> = [];
+  const o = cfg.data.get('o');
+  if (!(o instanceof Map)) return out;
+  for (const [base, info] of o) {
+    if (!(info instanceof Map)) continue;
+    const pk = info.get('#');
+    if (!(pk instanceof Uint8Array)) continue;
+    const rooms = info.get('R');
+    if (!(rooms instanceof Map)) continue;
+    for (const [roomKey, e] of rooms) {
+      if (!(e instanceof Map)) continue;
+      try {
+        const canonicalBase = canonicalBaseUrl(base);
+        if (pk.length !== 32) throw new Error('Invalid pubkey: expected a 32-byte pubkey');
+        let room = roomKey;
+        canonicalRoom(room);
+        const n = e.get('n');
+        if (n instanceof Uint8Array) {
+          room = str(n);
+          canonicalRoom(room);
+        }
+        const notify = int(e, '@');
+        out.push({
+          base: canonicalBase,
+          room,
+          pubkey: toHex(pk),
+          priority: int(e, '+'),
+          joinedSeconds: toEpochSeconds(Math.max(0, int(e, 'j'))),
+          notifications: notify >= 0 && notify <= 3 ? notify : 0,
+          muteUntilSeconds: toEpochSeconds(int(e, '!')),
+        });
+      } catch {
+        continue;
+      }
+    }
+  }
+  return out;
+}
+
+/** UserGroupsWrapper::setCommunityByFullUrl: joined (or its priority changed) */
+export function userGroupsSetCommunity(cfg: UserConfig, a: { base: string; room: string; pubkey: string }, priority: number): boolean {
+  const base = canonicalBaseUrl(a.base);
+  const norm = canonicalRoom(a.room);
+  if (!/^[0-9a-f]{64}$/.test(a.pubkey)) throw new Error('Invalid pubkey: expected a 32-byte pubkey');
+  return cfg.update(d => {
+    const server = subdict(subdict(d, 'o'), base);
+    server.set('#', fromHex(a.pubkey));
+    const e = subdict(subdict(server, 'R'), norm);
+    // (get_or_construct_community loads what is there, the room as it was written first included,
+    // then set() writes all of it back)
+    const n = e.get('n');
+    let room = a.room;
+    if (n instanceof Uint8Array) {
+      try {
+        room = canonicalRoom(str(n)) && str(n);
+      } catch {
+        room = a.room;
+      }
+    }
+    setNonzeroInt(e, '+', toPriority(priority, int(e, '+')));
+    setPositiveInt(e, 'j', toEpochSeconds(Math.max(0, int(e, 'j'))));
+    const notify = int(e, '@');
+    setPositiveInt(e, '@', notify >= 0 && notify <= 3 ? notify : 0);
+    setPositiveInt(e, '!', toEpochSeconds(int(e, '!')));
+    setFlag(e, 'i', int(e, 'i') !== 0);
+    e.set('n', utf8(room));
+  });
+}
+
+/** UserGroups::erase_community: left; the server goes too once it has no rooms */
+export function userGroupsEraseCommunity(cfg: UserConfig, a: { base: string; room: string }): boolean {
+  const base = canonicalBaseUrl(a.base);
+  const norm = canonicalRoom(a.room);
+  return cfg.update(d => {
+    const o = d.get('o');
+    const server = o instanceof Map ? o.get(base) : undefined;
+    if (!(server instanceof Map)) return;
+    const rooms = server.get('R');
+    if (rooms instanceof Map) rooms.delete(norm);
+    if (!(rooms instanceof Map) || !rooms.size) (o as BtDict).delete(base);
+  });
 }
 
 export type GroupSet = {

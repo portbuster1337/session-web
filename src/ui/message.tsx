@@ -1,17 +1,20 @@
 import { Fragment } from 'preact';
 import { useEffect, useState } from 'preact/hooks';
-import type { SessionClient } from '../client/client';
+import { shortenId, type SessionClient } from '../client/client';
 import type { Attachment, Message } from '../client/types';
 import { formatTimer } from '../client/types';
 import { canDisplayImage, isAudio, isImage, isVideo } from '../client/media';
 import { Avatar, Confirm, ContextMenu, Modal, Popover, Spinner, anchorOf, toast, type Anchor, type MenuItem } from './components';
 import { isSessionId } from '../core/keys';
-import { showAutoDownloadDialog } from './actions';
+import { isCommunityId } from '../core/sogs';
+import { showAutoDownloadDialog, showBanDialog, showJoinCommunityInvite } from './actions';
+import type { OpenConversation } from './platform';
 import { systemContent } from './systemText';
 import { t, tStripped } from './strings';
 import {
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   CircleCheck,
   CircleEllipsis,
   Copy,
@@ -38,6 +41,7 @@ import {
   Trash2,
   TriangleAlert,
   UserMinus,
+  UserRoundX,
   Users,
   X,
 } from './icons';
@@ -197,6 +201,9 @@ function ClickToTrustSender(props: { client: SessionClient; message: Message }) 
   );
 }
 
+/** session-desktop REACT_LIMIT: with more kinds of reactions, 4 are shown and the rest folded */
+const REACT_LIMIT = 6;
+
 type Overlay = null | { kind: 'menu'; x?: number; y?: number; anchor?: Anchor } | { kind: 'react'; anchor: Anchor } | { kind: 'picker'; anchor: Anchor };
 
 /** session-desktop useDeleteMessagesCb: "Delete on this device only" / "Delete for everyone" (Note to Self: "on all my devices") */
@@ -315,8 +322,17 @@ export function MessageItem(props: {
   const [overlay, setOverlay] = useState<Overlay>(null);
   const [confirmDel, setConfirmDel] = useState(false);
   const [info, setInfo] = useState(false);
+  const [allReactions, setAllReactions] = useState(false);
   const group = isGroup(m.convoId);
-  const authorIsAdmin = group && client.groups.membersOf(m.convoId).find(x => x.sessionId === m.author)?.admin;
+  const community = isCommunityId(m.convoId);
+  const role = community ? client.communities.role(m.convoId, m.author) : group && client.groups.membersOf(m.convoId).find(x => x.sessionId === m.author)?.admin ? 'admin' : null;
+  const me = client.meIn(m.convoId);
+  // session-desktop Mention: in communities with the shortened ID after the name
+  const mention = (id: string) => {
+    const r = client.mentionName(id);
+    const short = shortenId(id.toLowerCase());
+    return { ...r, suffix: community && !r.me && r.name !== short ? short : undefined };
+  };
   const quoted = m.quote ? client.getMessages(m.convoId).find(x => x.sentAt === m.quote!.id && x.author === m.quote!.author) : undefined;
   // attachments of 1:1 chats only download once that chat is trusted ("Auto Download")
   const untrusted = !m.outgoing && m.attachments.some(a => !a.local) && !client.isTrustedForDownload(m.convoId);
@@ -350,6 +366,10 @@ export function MessageItem(props: {
     items.push({ key: 'info', label: 'Info', icon: Info, onSelect: () => setInfo(true) });
     if (!m.outgoing && isSessionId(m.author)) {
       items.push({ key: 'copy-id', label: 'Copy Account ID', icon: Copy, onSelect: () => void copyText(m.author).then(() => toast('Copied')) });
+    }
+    // session-desktop MessageContextMenu: moderators of a community can ban the sender
+    if (community && !m.outgoing && client.communities.isModerator(m.convoId)) {
+      items.push({ key: 'ban', label: tStripped('banUser'), icon: UserRoundX, danger: true, onSelect: () => showBanDialog(client, m.convoId, 'ban', m.author) });
     }
     items.push(del);
     return items;
@@ -417,17 +437,28 @@ export function MessageItem(props: {
     );
   }
 
-  const reactions = Object.entries(m.reactions ?? {}).filter(([, who]) => who.length);
+  // (in communities the server says how many reacted, and lists only some of them); the most
+  // frequent first (session-desktop sortedReacts)
+  const reactions = Object.entries(m.reactions ?? {})
+    .map(([emoji, who]) => ({ emoji, who, count: Math.max(m.reactionCounts?.[emoji] ?? 0, who.length) }))
+    .filter(r => r.count > 0)
+    .sort((a, b) => b.count - a.count);
+  const folded = reactions.length > REACT_LIMIT && !allReactions;
+  const shownReactions = folded ? reactions.slice(0, 4) : reactions;
+  const reactors = (who: Array<string>, count: number) => {
+    const names = who.map(w => (client.isMe(w) ? 'You' : client.authorName(w)));
+    return count > names.length ? `${names.join(', ')} and ${count - names.length} other${count - names.length > 1 ? 's' : ''}` : names.join(', ');
+  };
   return (
     <div class={rowClass} data-testid="message" onContextMenu={onContextMenu}>
-      {group && !m.outgoing && <div class="msg-avatar">{!props.grouped && <ViewableAvatar client={client} id={m.author} size={30} name={client.authorName(m.author)} />}</div>}
+      {(group || community) && !m.outgoing && <div class="msg-avatar">{!props.grouped && <ViewableAvatar client={client} id={m.author} size={30} name={client.authorName(m.author)} />}</div>}
       <div class="msg-col">
         {props.showAuthor && !props.grouped && (
           <div class="msg-author">
             {client.authorName(m.author)}
-            {authorIsAdmin && (
-              <span class="role-badge" title="Group admin">
-                <Crown size={12} /> Admin
+            {role && (
+              <span class="role-badge" title={community ? (role === 'admin' ? 'Community admin' : 'Community moderator') : 'Group admin'}>
+                <Crown size={12} /> {role === 'admin' ? 'Admin' : 'Moderator'}
               </span>
             )}
           </div>
@@ -436,7 +467,7 @@ export function MessageItem(props: {
         <div class={`bubble ${visualMedia.length && !m.body && !others.length && !m.quote ? 'media-only' : ''} ${untrusted && !m.body && !m.quote ? 'hidden' : ''}`}>
           {m.quote && (
             <div class="quote">
-              <div class="quote-author">{m.quote.author === client.sessionId ? 'You' : client.authorName(m.quote.author)}</div>
+              <div class="quote-author">{client.isMe(m.quote.author) ? 'You' : client.authorName(m.quote.author)}</div>
               <div class="quote-text">{quoted ? snippetFor(quoted) : 'Original message not found'}</div>
             </div>
           )}
@@ -454,19 +485,28 @@ export function MessageItem(props: {
             <AttachmentView key={a.id} client={client} message={m} att={a} single onOpen={() => undefined} />
           ))}
           {m.kind === 'community-invite' && m.invite && (
-            <div class="invite-card">
-              <div class="name with-icon">
-                <Users size={16} /> {m.invite.name}
-              </div>
-              <div class="muted small">Community invitation — communities are not supported by this web client yet.</div>
-              {m.invite.url && (
-                <button class="btn ghost small" onClick={() => void copyText(m.invite!.url!).then(() => toast('Copied'))}>
-                  Copy link
-                </button>
-              )}
-            </div>
+            // session-desktop CommunityInvitation: joining it asks first
+            <button
+              class="invite-card"
+              data-testid="community-invitation"
+              disabled={!m.invite.url}
+              onClick={() =>
+                showJoinCommunityInvite(client, m.invite!, id =>
+                  window.dispatchEvent(new CustomEvent<OpenConversation>('open-conversation', { detail: { accountId: client.sessionId, convoId: id } }))
+                )
+              }
+            >
+              <span class="invite-icon">
+                <Users size={20} />
+              </span>
+              <span class="grow">
+                <span class="name block">{m.invite.name || tStripped('communityUnknown')}</span>
+                <span class="muted small block">{tStripped('communityInvitation')}</span>
+                {m.invite.url && <span class="muted small block break mono">{m.invite.url.replace(/\?public_key=.*$/, '')}</span>}
+              </span>
+            </button>
           )}
-          {m.body && <MessageText text={m.body} formatting={client.settings.formatting} />}
+          {m.body && <MessageText text={m.body} formatting={client.settings.formatting} mention={mention} />}
           <div class="meta">
             {m.expiresAt && (
               <span class="with-icon" title="Disappears in">
@@ -490,19 +530,25 @@ export function MessageItem(props: {
           </button>
         )}
         {reactions.length > 0 && (
-          <div class="reactions">
-            {reactions.map(([emoji, who]) => (
-              <button
-                key={emoji}
-                class={`reaction ${who.includes(client.sessionId) ? 'mine' : ''}`}
-                title={who.map(w => (w === client.sessionId ? 'You' : client.authorName(w))).join(', ')}
-                disabled={!canReact}
-                onClick={() => react(emoji)}
-              >
-                {emoji} {who.length > 1 ? who.length : ''}
+          <div class="reactions" data-testid="reactions">
+            {shownReactions.map(({ emoji, who, count }) => (
+              <button key={emoji} class={`reaction ${who.includes(me) ? 'mine' : ''}`} title={reactors(who, count)} disabled={!canReact} onClick={() => react(emoji)}>
+                {emoji} {count > 1 ? count : ''}
               </button>
             ))}
+            {folded && (
+              <button class="reaction-overflow" aria-label="Show all reactions" title={`${reactions.length - 4} more`} onClick={() => setAllReactions(true)} data-testid="reactions-more">
+                {reactions.slice(4, 7).map(r => (
+                  <span key={r.emoji}>{r.emoji}</span>
+                ))}
+              </button>
+            )}
           </div>
+        )}
+        {reactions.length > REACT_LIMIT && allReactions && (
+          <button class="link-btn small show-less with-icon" onClick={() => setAllReactions(false)} data-testid="reactions-less">
+            <ChevronUp size={14} /> Show Less
+          </button>
         )}
       </div>
       <div class="msg-actions">

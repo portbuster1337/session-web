@@ -608,6 +608,62 @@ test(
       await bob.keyboard.press('Escape');
     });
 
+    const updates = 'https://open.getsession.org/session-updates';
+    await step("communities: alice joins one of Session's own from the list; its messages, picture, admins; read-only", async () => {
+      await alice.getByRole('button', { name: 'New', exact: true }).click();
+      await alice.getByTestId('join-community-menu-item').click();
+      const dialog = alice.getByRole('dialog', { name: 'Join Community' });
+      // a link without the server's key, then one of Session's communities
+      await dialog.getByTestId('join-community-input').fill('https://open.getsession.org/session-updates');
+      await dialog.getByTestId('join-community-button').click();
+      await dialog.getByTestId('join-community-error').filter({ hasText: 'Invalid URL' }).waitFor();
+      await dialog.getByTestId('default-community-session-updates').click({ timeout: NET });
+      await alice.getByText('Joined Community').waitFor({ timeout: NET });
+      await title(alice, 'Session Updates').waitFor();
+      await alice.locator('.convo-header', { hasText: 'active members' }).waitFor();
+      await alice.locator('[data-testid=message]').first().waitFor({ timeout: NET });
+      await alice.locator('.msg-author .role-badge', { hasText: 'Admin' }).first().waitFor();
+      await imageSize(convoRow(alice, updates).locator('.avatar img'));
+      assert.equal(await alice.getByTestId('composer').isDisabled(), true);
+      assert.equal(await alice.getByTestId('composer').getAttribute('placeholder'), "You don't have write permissions in this community");
+      await alice.getByRole('button', { name: 'Conversation settings' }).click();
+      const url = (await alice.getByTestId('community-url').innerText()).trim();
+      assert.equal(url, `${updates}?public_key=a03c383cf63c3c4efe67acc52112a6dd734b3a946b9545f488aaa93da7991238`);
+      await alice.getByTestId('community-settings').getByText('Other Community members will see your Blinded ID.').waitFor();
+      await alice.keyboard.press('Escape');
+      await convoRow(alice, updates).click({ button: 'right' });
+      const menu = alice.getByTestId('context-menu');
+      for (const item of ['Pin', 'Copy Community URL', 'Invite Contacts', 'Leave Community', 'Clear All Messages']) await menu.getByRole('menuitem', { name: item, exact: true }).waitFor();
+      await alice.keyboard.press('Escape');
+      // joined already
+      await alice.getByRole('button', { name: 'New', exact: true }).click();
+      await alice.getByTestId('join-community-menu-item').click();
+      await dialog.getByTestId('join-community-input').fill(url.replace('https://open.getsession.org', 'http://open.getsession.org'));
+      await dialog.getByTestId('join-community-button').click();
+      await dialog.getByTestId('join-community-error').filter({ hasText: 'You are already a member of this community.' }).waitFor();
+      await alice.keyboard.press('Escape');
+    });
+
+    await step('communities: alice invites bob; bob joins from the invitation, then leaves', async () => {
+      await convoRow(alice, updates).click({ button: 'right' });
+      await alice.getByTestId('context-menu').getByRole('menuitem', { name: 'Invite Contacts' }).click();
+      const dialog = alice.getByRole('dialog', { name: 'Invite Contacts' });
+      await dialog.locator('.picker-row', { hasText: 'Bob Web' }).locator('input').check();
+      await dialog.getByTestId('invite-contacts-button').click();
+      await alice.getByText('Invite sent').waitFor({ timeout: NET });
+      await convoRow(bob, a.id).click({ timeout: NET });
+      const card = bob.getByTestId('community-invitation').filter({ hasText: 'Session Updates' });
+      await card.waitFor({ timeout: NET });
+      await card.click();
+      await confirm(bob, 'Join Community', 'Are you sure you want to join Session Updates?');
+      await title(bob, 'Session Updates').waitFor({ timeout: NET });
+      await bob.locator('[data-testid=message]').first().waitFor({ timeout: NET });
+      await convoRow(bob, updates).click({ button: 'right' });
+      await bob.getByTestId('context-menu').getByRole('menuitem', { name: 'Leave Community' }).click();
+      await confirm(bob, 'Leave Community', 'Are you sure you want to leave Session Updates?');
+      await convoRow(bob, updates).waitFor({ state: 'detached' });
+    });
+
     await step('lock: the vault only contains ciphertext, then unlock with the app password', async () => {
       await alice.getByRole('button', { name: 'Settings' }).first().click();
       await alice.getByRole('button', { name: 'Lock now' }).first().click();
@@ -632,6 +688,8 @@ test(
           'this one disappears',
           a.mnemonic.split(' ').slice(0, 3).join(' '),
           groupId,
+          'open.getsession.org',
+          'session-updates',
         ],
         // (markers of at least 4 bytes, so random ciphertext cannot match them by chance)
         [Buffer.from('JFIF'), Buffer.from('ftypisom')]
@@ -664,6 +722,10 @@ test(
       assert.equal(await restored.getByRole('dialog', { name: 'Pick your display name' }).count(), 0, 'no need to pick a name again');
       await imageSize(restored.locator('.sidebar-header .avatar img'));
       await restored.locator('.convo-row', { hasText: 'Web Group' }).waitFor({ timeout: NET });
+      // the community too (UserGroups), with its messages
+      await convoRow(restored, updates).click({ timeout: NET });
+      await title(restored, 'Session Updates').waitFor();
+      await restored.locator('[data-testid=message]').first().waitFor({ timeout: NET });
       await restored.getByRole('button', { name: 'Settings' }).first().click();
       assert.equal(await restored.getByTestId('display-name').inputValue(), 'Alice Web');
       await restored.locator('.settings-nav button', { hasText: 'Security' }).click();

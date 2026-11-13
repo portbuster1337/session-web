@@ -4,8 +4,8 @@
 
 A privacy-focused web client for the [Session](https://getsession.org) messenger. It speaks the
 Session protocol itself, entirely in the browser, and works with the official apps: 1:1 chats and
-message requests, groups, photos, videos, voice messages and files, profile pictures, reactions,
-disappearing messages, and multi-device sync with the official clients.
+message requests, groups, communities, photos, videos, voice messages and files, profile pictures,
+reactions, disappearing messages, and multi-device sync with the official clients.
 
 It follows the official implementations (Session Desktop, Android and
 [libsession-util](https://github.com/session-foundation/libsession-util)) closely, down to the
@@ -34,9 +34,15 @@ checked byte for byte against libsession.
   - the relay on your own computer (`npm start`, below), also from the Codeberg-hosted page;
   - any other Wisp relays, tried in order.
 - **Onion routing everywhere.** All other traffic goes through 3-hop onion paths, like the official
-  apps: swarm storage, the file server, ONS lookups and network time. After the first start, the
-  service node list is refreshed from 3 random service nodes that must agree (seed nodes are only
-  the fallback).
+  apps: swarm storage, the file server, community servers, ONS lookups and network time. After the
+  first start, the service node list is refreshed from 3 random service nodes that must agree (seed
+  nodes are only the fallback).
+- **Communities see a blinded ID.** On a community server you appear as a "blinded" ID derived
+  from your key and that server's key (`src/core/blinding.ts`, libsession's `blind15`), never as
+  your Account ID, and a different one on every server; every request to it is signed with that
+  key. The list of Session's own communities is fetched without it. As in the official apps,
+  what you post to a community (files included) is public to its members and not end-to-end
+  encrypted.
 - **Encrypted at rest.** Everything stored in the browser goes into one IndexedDB vault. Records are
   XChaCha20-Poly1305 encrypted under a master key per account. The key is stored in a record whose
   name and key are derived from the app password (Argon2id, 128 MiB), so the vault does not show
@@ -107,6 +113,23 @@ checked byte for byte against libsession.
   encrypted with the account, so before unlocking the screens follow the system's light or dark
   mode.
 
+## Communities
+
+Join a community from the **+** menu (Join Community): paste its link
+(`https://host/room?public_key=…`) or pick one of Session's own. Like Session Desktop
+(`ts/session/apis/open_group_api`), each server is polled with one batch request for all its rooms
+(new messages, deletions, reactions, room details and permissions); messages are only shown when
+signed by their sender. You can post text, photos, videos, voice messages and files (if the room
+allows it), reply, react (the server's counts, with who reacted as far as it lists them),
+delete your messages, invite contacts, and leave. Moderators can also delete anyone's messages and
+ban or unban people (with "Ban and Delete All"). Joined communities, their pinning and how far you
+read them are kept in the synced user configs, so they appear on your other devices, and the
+official apps' communities appear here.
+
+Not supported yet: message requests from community members (blinded messages; posts say that you
+do not take them, like the official apps' default), managing moderators and editing a room's
+details.
+
 ## Running it yourself
 
 ```sh
@@ -138,11 +161,13 @@ apps, so it works in them and vice versa.
 | `src/core/groups.ts` | groups v2: keys, info/members configs, subaccounts (libsession `groups`) |
 | `src/core/configMessage.ts`, `userConfigs.ts` | the synced user configs: merge/push like libsession `ConfigBase` |
 | `src/core/attachments.ts` | attachment and profile picture encryption |
+| `src/core/sogs.ts`, `blinding.ts`, `net/sogsApi.ts` | communities: URLs, posts, signed requests, blinded IDs (libsession `blinding`, `config/community`) |
 | `src/core/net/` | onion requests, service node pool, paths, swarms, file server |
 | `src/core/net/tls.ts`, `wisp.ts`, `wispTransport.ts` | TLS 1.3 in the browser, Wisp, the relays |
 | `src/core/vault.ts` | the encrypted local storage: accounts, passwords, duress passwords |
 | `src/client/accounts.ts` | several accounts in one browser, duress passwords, decoy accounts, account lists |
 | `src/client/session.ts` | the accounts open at once (the account sidebar) |
+| `src/client/communities.ts` | communities: joining, polling, posting, files, reactions, moderation |
 | `src/client/` | the client: messages, requests, groups, sync, media |
 | `src/ui/` | the Preact UI |
 | `server/relay.mjs` | the zero-dependency Wisp relay and static file server |
@@ -152,9 +177,9 @@ apps, so it works in them and vice versa.
 
 ```sh
 npm run typecheck
-npm test                 # unit tests (incl. TLS, two devices syncing over a simulated swarm, relay rules)
+npm test                 # unit tests (incl. TLS, two devices syncing over a simulated swarm, a simulated community server, relay rules)
 npm run test:interop     # against the official libsession-util (needs the oracle, see below)
-npm run test:network     # live Session network (through the relay, and the public relays): clients, groups, restore
+npm run test:network     # live Session network (through the relay, and the public relays): clients, groups, communities, restore
 npm run build && CHROME_PATH=/path/to/chrome npm run e2e   # browser end-to-end on the live network
 ```
 
@@ -164,9 +189,10 @@ Session Desktop uses), builds it and writes `/tmp/opencode/oracle` (set `WORK` /
 
 The browser test drives Chromium profiles through the production build on the live network. It
 covers message requests, text, photos, videos and forwarding, reactions, disappearing messages,
-groups, locking (and checks that IndexedDB only holds ciphertext), signing in on a new browser
-(profile, contacts, groups and history come back), themes, several accounts in one browser, and both
-kinds of duress password (including that deleted chats do not come back when signing in again).
+groups, communities (joining one of Session's, invitations, leaving), locking (and checks that
+IndexedDB only holds ciphertext), signing in on a new browser (profile, contacts, groups,
+communities and history come back), themes, several accounts in one browser, and both kinds of
+duress password (including that deleted chats do not come back when signing in again).
 
 ## Codeberg Pages
 

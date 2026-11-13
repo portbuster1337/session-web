@@ -8,7 +8,9 @@ import { existsSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { sodiumReady, sodium } from '../../src/core/sodium';
-import { fromHex, toHex, utf8, fromUtf8, randomBytes } from '../../src/core/bytes';
+import { fromHex, toBase64, toHex, utf8, fromUtf8, randomBytes } from '../../src/core/bytes';
+import { blind15Id, blind15IdsOf, blind15Sign } from '../../src/core/blinding';
+import { canonicalRoom, decodeCommunityMessage, encodeCommunityMessage, parseCommunityUrl } from '../../src/core/sogs';
 import { identityFromSeed } from '../../src/core/keys';
 import { AttachmentDomain, attachmentDecrypt, attachmentEncrypt } from '../../src/core/attachments';
 import { decode1o1, encodeFor1o1 } from '../../src/core/protocol';
@@ -63,6 +65,11 @@ function oracle(...rawArgs: Array<string>): Record<string, string> {
   for (const [k, v] of Object.entries(multi)) r[k] = v.join('\n');
   if (r.error) throw new Error(`oracle error: ${r.error}`);
   return r;
+}
+
+/** the same, with every value of a repeated key */
+function oracleMulti(...args: Array<string>): Record<string, Array<string>> {
+  return Object.fromEntries(Object.entries(oracle(...args)).map(([k, v]) => [k, v.split('\n')]));
 }
 
 test('attachments: byte-identical deterministic encryption vs libsession, both directions', { skip: !have }, () => {
@@ -204,4 +211,97 @@ test('user configs pushed by libsession (profile, contacts) are read by the web 
   assert.equal(contacts[0].nickname, 'nick');
   assert.ok(contacts[0].approved && contacts[0].approvedMe);
   void utf8;
+});
+
+// ----------------------------------------------------------------------------------- communities
+
+test('communities: blinded IDs, blinded signatures and the two IDs an Account ID can have (blind15)', { skip: !have }, () => {
+  for (let i = 0; i < 25; i++) {
+    const seed = randomBytes(32);
+    const server = randomBytes(32);
+    const msg = randomBytes((i * 53) % 400);
+    const id = identityFromSeed(seed);
+    const lib = oracleMulti('blind15', toHex(seed), toHex(server), toHex(msg));
+    assert.equal(blind15Id(id.edSk, server), lib.id[0]);
+    assert.equal(toHex(blind15Sign(id.edSk, server, msg)), lib.sig[0], 'byte-identical signatures');
+    assert.deepEqual(blind15IdsOf(id.sessionId, server), lib.from_sid);
+    assert.ok(sodium().crypto_sign_verify_detached(fromHex(lib.sig[0]), msg, fromHex(lib.id[0].slice(2))));
+  }
+});
+
+test('communities: posted payloads (encode_for_community, decode_for_community, with Envelopes too)', { skip: !have }, () => {
+  for (let i = 0; i < 20; i++) {
+    const content = SessionProtos.Content.encode({
+      sigTimestamp: Date.now() + i,
+      dataMessage: { body: 'x'.repeat((i * 37) % 500), profile: { displayName: `n${i}` } },
+    }).finish();
+    const lib = oracle('community_encode', toHex(content));
+    assert.equal(toHex(encodeCommunityMessage(content)), lib.payload, 'padded the same');
+    const dec = oracle('community_decode', lib.payload);
+    const ours = decodeCommunityMessage(fromHex(lib.payload));
+    assert.equal(dec.envelope, '0');
+    assert.equal(ours.envelope, false);
+    assert.equal(toHex(ours.contentBytes), dec.content);
+    // what communities are moving to: an Envelope around the padded Content
+    const env = SessionProtos.Envelope.encode({ type: SessionProtos.Envelope.Type.SESSION_MESSAGE, timestamp: Date.now(), content: encodeCommunityMessage(content) }).finish();
+    const dec2 = oracle('community_decode', toHex(env));
+    const ours2 = decodeCommunityMessage(env);
+    assert.equal(dec2.envelope, '1');
+    assert.equal(ours2.envelope, true);
+    assert.equal(toHex(ours2.contentBytes), dec2.content);
+    // unpadded (some clients do not pad)
+    const ours3 = decodeCommunityMessage(content);
+    assert.equal(toHex(ours3.contentBytes), oracle('community_decode', toHex(content)).content);
+  }
+});
+
+test('communities: URLs read like libsession (parse_partial_url, canonical base URL and room)', { skip: !have }, () => {
+  const pk = toHex(randomBytes(32));
+  const pkB64 = toBase64(fromHex(pk));
+  const cases = [
+    `https://open.getsession.org/session-updates?public_key=${pk}`,
+    `HTTPS://Open.GetSession.org/Session-Updates?public_key=${pk.toUpperCase()}`,
+    `http://116.203.70.33/main?public_key=${pk}`,
+    `https://example.org:443/r/room_1?public_key=${pk}`,
+    `http://example.org:80/room?public_key=${pkB64}`,
+    `http://example.org:8080/room?public_key=${pkB64.replace(/=$/, '')}`,
+    `https://sub.example.co.uk:8443/r/a-b_c?public_key=${pk}`,
+    `https://example.org/room/extra?public_key=${pk}`,
+    `https://exa_mple.org/room?public_key=${pk}`,
+    `https://localhost/room?public_key=${pk}`,
+    `ftp://example.org/room?public_key=${pk}`,
+    `https://example.org/room?public_key=${pk.slice(2)}`,
+    `https://example.org:99999/room?public_key=${pk}`,
+  ];
+  for (const url of cases) {
+    let lib: Record<string, string> | null = null;
+    try {
+      lib = oracle('community_url', url);
+    } catch {
+      lib = null;
+    }
+    let ours: ReturnType<typeof parseCommunityUrl> | null = null;
+    try {
+      ours = parseCommunityUrl(url);
+    } catch {
+      ours = null;
+    }
+    if (!lib || !lib.pubkey) {
+      assert.equal(ours, null, `${url}: rejected by both`);
+      continue;
+    }
+    // (libsession's parser leaves the room unchecked, the rules of community::set_room do)
+    let room: string | null = lib.room;
+    try {
+      canonicalRoom(room);
+    } catch {
+      room = null;
+    }
+    if (room === null) {
+      assert.equal(ours, null, `${url}: rejected (room)`);
+      continue;
+    }
+    assert.ok(ours, url);
+    assert.deepEqual({ base: ours!.base, room: ours!.room, pubkey: ours!.pubkey }, { base: lib.base, room: lib.room, pubkey: lib.pubkey }, url);
+  }
 });

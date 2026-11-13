@@ -118,6 +118,6 @@ export function systemPlainText(client: SessionClient, m: Message): string {
 
 /** One-line preview of a message (conversation list, quotes). */
 export function previewText(client: SessionClient, m: Message): string {
-  if (m.kind === 'visible' || m.kind === 'community-invite' || m.deleted) return snippetFor(m);
+  if (m.kind === 'visible' || m.kind === 'community-invite' || m.deleted) return m.deleted ? snippetFor(m) : client.withMentionNames(snippetFor(m));
   return systemPlainText(client, m);
 }

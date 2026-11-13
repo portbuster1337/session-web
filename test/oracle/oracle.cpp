@@ -9,6 +9,8 @@
 #include <sstream>
 #include <iostream>
 #include <session/attachments.hpp>
+#include <session/blinding.hpp>
+#include <session/config/community.hpp>
 #include <session/config/contacts.hpp>
 #include <session/config/convo_info_volatile.hpp>
 #include <session/config/groups/info.hpp>
@@ -89,6 +91,30 @@ int main(int argc, char** argv) {
                     rcpt,
                     std::nullopt);
             std::cout << "payload=" << X(out) << "\n";
+        } else if (cmd == "blind15") {  // seed server_pk message
+            auto sk = sk_from_seed(H(a[0]));
+            auto spk = H(a[1]);
+            auto [A, sec] = blind15_key_pair({sk.data(), 64}, S(spk));
+            std::cout << "id=15" << X(A) << "\n";
+            auto sig = blind15_sign({sk.data(), 64}, a[1], S(H(a[2])));
+            std::cout << "sig=" << X(sig) << "\n";
+            auto ids = blind15_id(sid_of(sk), a[1]);
+            std::cout << "from_sid=" << ids[0] << "\n";
+            std::cout << "from_sid=" << ids[1] << "\n";
+        } else if (cmd == "community_encode") {  // content
+            auto out = encode_for_community(S(H(a[0])), std::nullopt);
+            std::cout << "payload=" << X(out) << "\n";
+        } else if (cmd == "community_decode") {  // payload
+            array_uc32 pro_pk{};
+            auto d = decode_for_community(S(H(a[0])), std::chrono::sys_seconds{std::chrono::seconds{0}}, pro_pk);
+            std::cout << "envelope=" << (d.envelope ? 1 : 0) << "\n";
+            std::cout << "content=" << X(d.content_plaintext) << "\n";
+        } else if (cmd == "community_url") {  // url
+            auto [base, room, pk] = community::parse_partial_url(a[0]);
+            std::cout << "base=" << base << "\n";
+            std::cout << "room=" << room << "\n";
+            std::cout << "room_norm=" << community::canonical_room(room) << "\n";
+            std::cout << "pubkey=" << (pk ? X(*pk) : std::string{}) << "\n";
         } else if (cmd == "decode1o1") {  // recipient_seed payload
             auto sk = sk_from_seed(H(a[0]));
             std::span<const uint8_t> key{sk.data(), 64};
@@ -334,6 +360,16 @@ int main(int argc, char** argv) {
                             c.unread = unread;
                             v.set(c);
                         }
+                    } else if (o == "vol_community") {  // ConvoInfoVolatileWrapper::setCommunityByFullUrl
+                        auto& v = dynamic_cast<ConvoInfoVolatile&>(cfg);
+                        auto c = v.get_or_construct_community(op.at("url").get<std::string>());
+                        int64_t lr = op.value("lastRead", int64_t{0});
+                        if (lr > c.last_read) c.last_read = lr;
+                        c.unread = op.value("unread", false);
+                        v.set(c);
+                    } else if (o == "vol_erase_community") {  // ConvoInfoVolatileWrapper::eraseCommunityByFullUrl
+                        auto [base, room, pk] = community::parse_full_url(op.at("url").get<std::string>());
+                        dynamic_cast<ConvoInfoVolatile&>(cfg).erase_community(base, room);
                     } else if (o == "vol_erase_1o1") {
                         dynamic_cast<ConvoInfoVolatile&>(cfg).erase_1to1(id);
                     } else if (o == "vol_erase_group") {
@@ -359,6 +395,14 @@ int main(int argc, char** argv) {
                         }
                     } else if (o == "group_erase") {
                         dynamic_cast<UserGroups&>(cfg).erase_group(id);
+                    } else if (o == "community_set") {  // UserGroupsWrapper::setCommunityByFullUrl
+                        auto& ug = dynamic_cast<UserGroups&>(cfg);
+                        auto c = ug.get_or_construct_community(op.at("url").get<std::string>());
+                        c.priority = to_priority(op.value("priority", int64_t{0}), c.priority);
+                        ug.set(c);
+                    } else if (o == "community_erase") {  // UserGroupsWrapper::eraseCommunityByFullUrl
+                        auto [base, room, pk] = community::parse_full_url(op.at("url").get<std::string>());
+                        dynamic_cast<UserGroups&>(cfg).erase_community(base, room);
                     } else {
                         throw std::invalid_argument{"unknown op " + o};
                     }
