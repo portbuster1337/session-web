@@ -24,6 +24,8 @@ import {
   profileSetNtsPriority,
   profileSetPic,
   profileSetReuploadPic,
+  profileGetBlindedMsgReqs,
+  profileSetBlindedMsgReqs,
   userGroupsErase,
   userGroupsGet,
   userGroupsGetAll,
@@ -93,6 +95,7 @@ import {
   type ExpirationMode,
   type Message,
   type NetStatus,
+  type NotifySetting,
   type OutgoingFile,
   type Settings,
 } from './types';
@@ -442,7 +445,7 @@ export class SessionClient {
   /** We started this conversation but they did not accept us yet. */
   isOutgoingRequest(convoId: string): boolean {
     const c = this.convos.get(convoId);
-    if (!c || !c.active || c.blocked || !isSessionId(convoId) || convoId === this.sessionId) return false;
+    if (!c || !c.active || c.blocked || (!isSessionId(convoId) && !isBlindedId(convoId)) || convoId === this.sessionId) return false;
     return !c.approvedMe;
   }
 
@@ -557,10 +560,43 @@ export class SessionClient {
     return this.messages.get(convoId)?.find(m => m.author === author && m.sentAt === sentAt);
   }
 
+  /** (session-desktop _getGlobalUnreadCount: muted conversations do not count) */
   totalUnread(): number {
     let n = 0;
-    for (const c of this.conversationList()) n += c.unread;
+    for (const c of this.conversationList()) if (c.notify !== 'disabled') n += c.unread;
     return n;
+  }
+
+  /** session-desktop getNotificationsFor */
+  notifySetting(convoId: string): NotifySetting {
+    return this.convos.get(convoId)?.notify ?? 'all';
+  }
+
+  /** session-desktop useShowNotificationFor: not for Note to Self, requests, blocked or left chats */
+  canSetNotify(convoId: string): boolean {
+    const c = this.convos.get(convoId);
+    if (!c || convoId === this.sessionId || c.blocked || this.isIncomingRequest(convoId)) return false;
+    if (isGroupId(convoId)) {
+      const g = this.groups.get(convoId);
+      return !!g && !g.kicked && !g.destroyed && !g.invitePending;
+    }
+    if (isCommunityId(convoId)) return !!this.communities.get(convoId);
+    return !!c.active && (this.isFriend(convoId) || isBlindedId(convoId));
+  }
+
+  /** session-desktop setNotificationForConvoId: All Messages, Mentions Only, Mute (kept on this device) */
+  setNotify(convoId: string, value: NotifySetting) {
+    const c = this.convos.get(convoId);
+    if (!c || (c.notify ?? 'all') === value) return;
+    c.notify = value === 'all' ? undefined : value;
+    this.markDirty('convos');
+    this.emit();
+  }
+
+  /** a message mentions us (any of our IDs), or answers one of ours (session-desktop notify: mentions_only) */
+  mentionsUs(msg: Message): boolean {
+    for (const m of (msg.body ?? '').matchAll(MENTION)) if (this.isMe(m[1].toLowerCase())) return true;
+    return !!msg.quote && this.isMe(msg.quote.author);
   }
 
   configNotice(): string | null {
@@ -980,6 +1016,8 @@ export class SessionClient {
   /** session-desktop handleUserProfileUpdate */
   private applyUserProfileConfig() {
     const p = profileGet(this.userConfigs[2]);
+    const blindedRequests = profileGetBlindedMsgReqs(this.userConfigs[2]);
+    if (blindedRequests !== null && blindedRequests !== this.settings.communityMessageRequests) this.updateSettings({ communityMessageRequests: blindedRequests });
     const nts = this.getOrCreateConvo(this.sessionId);
     const hidden = p.ntsPriority < 0;
     const priority = Math.max(0, p.ntsPriority);
@@ -1386,16 +1424,23 @@ export class SessionClient {
     }
   }
 
-  private async handleContent(d: Decoded1o1, m: RetrievedMessage) {
+  private async handleContent(d: Decoded1o1, m: RetrievedMessage, opts: { community?: boolean } = {}) {
     const { content } = d;
     const sender = d.senderSessionId;
     const sentAt = d.envelopeTimestamp;
     const sig = num(content.sigTimestamp);
-    if (sig && sentAt && sig !== sentAt) {
+    // (session-desktop shouldProcessContentMessage: messages through a community inbox have the
+    // server's time, within 6 hours of their own)
+    if (sig && sentAt && (opts.community ? Math.abs(sig - sentAt) > 6 * 3600_000 : sig !== sentAt)) {
       this.log('warn', 'dropping message: envelope/content timestamps differ');
       return;
     }
     const fromUs = sender === this.sessionId;
+    // someone we wrote to from a community answers with their Account ID: one conversation from now on
+    if (!fromUs && isSessionId(sender)) {
+      const blinded = this.communities.blindedConversationsOf(sender);
+      if (blinded.length) this.mergeBlinded(sender, blinded);
+    }
     if (!fromUs && this.convos.get(sender)?.blocked && !content.dataMessage?.groupUpdateMessage?.promoteMessage) return;
 
     if (content.dataMessage) return this.handleDataMessage(d, m, content.dataMessage as SessionProtos.DataMessage);
@@ -1650,6 +1695,99 @@ export class SessionClient {
     for (const a of msg.attachments) void this.downloadAttachment(msg.id, a.id);
   }
 
+  /**
+   * @internal a message request from someone met in a community (session-desktop
+   * handleInboxOutboxMessages: through our inbox on its server, their Account ID in it), handled
+   * like a 1:1 message from them.
+   */
+  async receiveInboxMessage(sender: string, sentAt: number, content: SessionProtos.Content, contentBytes: Uint8Array): Promise<boolean> {
+    if (!isSessionId(sender) || sender === this.sessionId || sentAt < this.ignoreBefore) return false;
+    await this.handleContent({ envelopeTimestamp: sentAt, senderSessionId: sender, senderEdPk: new Uint8Array(0), content, contentBytes }, { hash: '', data: '' }, { community: true });
+    return true;
+  }
+
+  /**
+   * @internal what we sent to a blinded ID (our outbox, from here or another device): in the chat
+   * with them (their Account ID's, once known), which is then accepted by us.
+   */
+  receiveOutboxMessage(recipient: string, server: { base: string; pubkey: string; origin?: string }, sentAt: number, content: SessionProtos.Content): boolean {
+    const dm = content.dataMessage;
+    if (!dm || sentAt < this.ignoreBefore) return false;
+    const target = this.communities.resolveBlinded(recipient) ?? recipient;
+    if (this.findMessage(target, this.sessionId, sentAt)) return false;
+    const c = this.getOrCreateConvo(target);
+    if (isBlindedId(target) && !c.blindedServer) c.blindedServer = server;
+    // (session-desktop: "so that the conversation appears on restore from seed")
+    c.approved = true;
+    void this.ingestDataMessage({ convoId: target, sender: this.sessionId, sentAt, hash: '', content, dm: dm as SessionProtos.DataMessage, isGroup: false }).catch(e =>
+      this.log('warn', `outbox message: ${(e as Error).message}`)
+    );
+    return true;
+  }
+
+  /**
+   * "Message" in the profile of a community member: the 1:1 chat with them if we know their Account
+   * ID, else a chat through the server's inbox, by their blinded ID (session-desktop UserProfileModal).
+   */
+  startBlindedConversation(roomId: string, blindedId: string): string {
+    if (!isBlindedId(blindedId)) throw new Error('Not a blinded ID');
+    const known = this.communities.resolveBlinded(blindedId);
+    if (known) {
+      this.startConversation(known);
+      return known;
+    }
+    const server = this.communities.serverOfRoom(roomId);
+    if (!server) throw new Error('You are not a member of this community');
+    const c = this.getOrCreateConvo(blindedId);
+    c.blindedServer = { ...server, origin: roomId };
+    if (!c.active) {
+      c.active = true;
+      c.lastActivity = Date.now();
+    }
+    c.hidden = false;
+    this.touchConvo(c);
+    this.emit();
+    return blindedId;
+  }
+
+  /** session-desktop handleMessageRequestResponse (convosToMerge): blinded chats become the chat with their Account ID */
+  private mergeBlinded(sessionId: string, blindedIds: Array<string>) {
+    const c = this.getOrCreateConvo(sessionId);
+    for (const bid of blindedIds) {
+      const b = this.convos.get(bid);
+      if (!b) continue;
+      if (b.blindedServer) this.communities.learnBlinded(bid, sessionId, b.blindedServer.pubkey);
+      for (const m of this.messages.get(bid) ?? []) {
+        m.convoId = sessionId;
+        if (!m.outgoing) m.author = sessionId;
+        if (!this.findMessage(sessionId, m.author, m.sentAt)) this.insertMessage(m);
+      }
+      c.approved = c.approved || b.approved;
+      c.active = true;
+      c.hidden = false;
+      c.priority = Math.max(c.priority, b.priority);
+      c.lastActivity = Math.max(c.lastActivity, b.lastActivity);
+      c.lastReadTs = Math.max(c.lastReadTs, b.lastReadTs);
+      if (this.openConvo === bid) this.openConvo = sessionId;
+      this.convos.delete(bid);
+      this.messages.delete(bid);
+      this.touchMessages(bid);
+      void this.vault.delete(`avatar:${bid}`).catch(() => undefined);
+      this.log('info', `merged a blinded conversation into ${sessionId.slice(0, 8)}…`);
+    }
+    this.recomputeUnread(c);
+    this.markDirty('convos');
+    this.touchConvo(c);
+    this.emit();
+  }
+
+  /** "Community Message Requests" (session-desktop setEnableBlindedMsgRequest: also in the UserProfile config) */
+  setCommunityMessageRequests(on: boolean) {
+    this.updateSettings({ communityMessageRequests: on });
+    this.withConfig(() => profileSetBlindedMsgReqs(this.userConfigs[2], on, this.nowSeconds()));
+    if (on) this.communities.pollNow();
+  }
+
   /** @internal a message removed entirely (a community message deleted on the server) */
   dropMessage(m: Message) {
     const list = this.messages.get(m.convoId);
@@ -1725,6 +1863,9 @@ export class SessionClient {
       }
       return;
     }
+    // session-desktop notify(): muted, or only mentions of us and answers to us
+    if (c.notify === 'disabled') return;
+    if (c.notify === 'mentions_only' && !this.mentionsUs(msg)) return;
     // session-desktop util/notifications.ts: "Name and Content", "Name Only", "No Name or Content"
     const level = this.settings.notificationContent;
     const name = this.displayName(c.id);
@@ -1925,6 +2066,10 @@ export class SessionClient {
       if (!r) throw new Error('You are not a member of this community');
       if (!r.write) throw new Error("You don't have write permissions in this community");
       if (files.length && !r.upload) throw new Error('You cannot send attachments in this community');
+    } else if (isBlindedId(convoId)) {
+      if (!c.blindedServer) throw new Error('This conversation has no community server');
+      if (!this.communities.takesRequests(convoId)) throw new Error(`${this.displayName(convoId)} has message requests from Community conversations turned off, so you cannot send them a message.`);
+      if (files.length) throw new Error('You cannot send attachments until your Message Request is accepted');
     } else if (isGroupId(convoId)) {
       const g = this.groups.get(convoId);
       if (!g) throw new Error('Unknown group');
@@ -1986,6 +2131,7 @@ export class SessionClient {
     this.touchConvo(c);
     this.emit();
     if (isCommunityId(convoId)) void this.dispatchCommunity(msg);
+    else if (isBlindedId(convoId)) void this.dispatchBlinded(msg);
     else void this.dispatch(msg, acceptsRequest);
     return msg;
   }
@@ -2011,7 +2157,35 @@ export class SessionClient {
     msg.error = undefined;
     this.emit();
     if (isCommunityId(msg.convoId)) await this.dispatchCommunity(msg);
+    else if (isBlindedId(msg.convoId)) await this.dispatchBlinded(msg);
     else await this.dispatch(msg, false);
+  }
+
+  /** to someone by their blinded ID: through the inbox of their community's server (session-desktop sendBlindedMessageRequest) */
+  private async dispatchBlinded(msg: Message) {
+    const c = this.convos.get(msg.convoId);
+    try {
+      if (!c?.blindedServer) throw new Error('This conversation has no community server');
+      const content = M.visibleMessage({
+        sentAt: msg.sentAt,
+        body: msg.body,
+        quote: msg.quote,
+        profile: this.outgoingProfile(),
+        expiration: { mode: 'off', seconds: 0 },
+        blocksCommunityMessageRequests: !this.settings.communityMessageRequests,
+        communityInvite: msg.kind === 'community-invite' && msg.invite?.url ? { url: msg.invite.url, name: msg.invite.name } : null,
+      });
+      const r = await this.communities.sendToBlinded(c.blindedServer, msg.convoId, content, msg.sentAt);
+      msg.serverId = r.id;
+      msg.status = 'sent';
+      // (the recipient sees the server's time)
+      this.moveMessage(msg, r.posted);
+    } catch (e) {
+      msg.status = 'failed';
+      msg.error = (e as Error).message;
+    }
+    this.touchMessages(msg.convoId);
+    this.emit();
   }
 
   /** a post to a community: its files are uploaded to the room, then it is posted (session-desktop sendToOpenGroupV2) */
@@ -2230,6 +2404,8 @@ export class SessionClient {
   /** Messages can be posted (in communities: with the write permission of the room). */
   canWrite(convoId: string): boolean {
     if (isCommunityId(convoId)) return !!this.communities.get(convoId)?.write;
+    // (someone of a community who takes no message requests)
+    if (isBlindedId(convoId)) return this.communities.takesRequests(convoId);
     return true;
   }
 
@@ -2312,6 +2488,11 @@ export class SessionClient {
     if (!c) return;
     if (isCommunityId(convoId)) {
       void this.leaveCommunity(convoId);
+      return;
+    }
+    // (a chat with someone of a community, by their blinded ID: it goes entirely)
+    if (isBlindedId(convoId)) {
+      this.forgetConversation(convoId);
       return;
     }
     if (convoId !== this.sessionId) void this.removeFromOurSwarm(this.swarmHashesOf(convoId));
@@ -2488,14 +2669,14 @@ export class SessionClient {
 
   /** Which disappearing modes a conversation supports (same rules as session-desktop). */
   expirationModes(convoId: string): Array<ExpirationMode> {
-    if (isCommunityId(convoId)) return ['off'];
+    if (isCommunityId(convoId) || isBlindedId(convoId)) return ['off'];
     if (isGroupId(convoId) || convoId === this.sessionId) return ['off', 'deleteAfterSend'];
     return ['off', 'deleteAfterRead', 'deleteAfterSend'];
   }
 
   canChangeExpiration(convoId: string): boolean {
-    // (communities have no disappearing messages)
-    if (isCommunityId(convoId)) return false;
+    // (communities, and chats through their inboxes, have no disappearing messages)
+    if (isCommunityId(convoId) || isBlindedId(convoId)) return false;
     if (isGroupId(convoId)) return this.groups.isAdmin(convoId) && !this.isIncomingRequest(convoId);
     // session-desktop setDisappearingMessagesByConvoId: not while a message request is pending
     if (this.convos.get(convoId)?.blocked) return false;
@@ -2842,7 +3023,7 @@ export class SessionClient {
 
   /** @internal removes a 1:1 conversation and the contact entirely (or a community's conversation, once left) */
   forgetConversation(convoId: string) {
-    if (isCommunityId(convoId)) {
+    if (isCommunityId(convoId) || isBlindedId(convoId)) {
       for (const m of this.messages.get(convoId) ?? []) for (const a of m.attachments) void this.vault.delete(`att:${a.id}`).catch(() => undefined);
       this.convos.delete(convoId);
       this.messages.delete(convoId);

@@ -4,7 +4,7 @@
 //  - signatures of posted messages, and the X-SOGS-* headers that authenticate requests
 //    (session-desktop sogsBlinding.ts getOpenGroupHeaders)
 import { concat, fromBase64, fromHex, toBase64, toHex, utf8 } from './bytes';
-import { blind15Id, blind15Sign } from './blinding';
+import { blind15Id, blind15Sign, decryptFromBlindedRecipient, encryptForBlindedRecipient } from './blinding';
 import type { Identity } from './keys';
 import { padMessage, unpadMessage } from './protocol';
 import { SessionProtos } from './proto';
@@ -230,6 +230,23 @@ export function decodeCommunityMessage(data: Uint8Array): { content: SessionProt
   }
   const contentBytes = unpadMessage(plain);
   return { content: SessionProtos.Content.decode(contentBytes), contentBytes: contentBytes.slice(), envelope };
+}
+
+/**
+ * encode_for_community_inbox (without Session Pro): a message to someone met in a community, by
+ * their blinded ID: the padded Content, encrypted for them (core/blinding.ts).
+ */
+export function encodeCommunityInbox(id: Identity, serverPubkey: string, recipientBlindedId: string, content: Uint8Array): Uint8Array {
+  return encryptForBlindedRecipient(id.edSk, fromHex(serverPubkey), fromHex(recipientBlindedId), padMessage(content));
+}
+
+/**
+ * A message of our community inbox (or outbox): its Content (session-desktop
+ * decryptWithSessionBlindingProtocol, then decode_for_community) and the Account ID of its sender.
+ */
+export function decodeCommunityInbox(id: Identity, serverPubkey: string, senderBlindedId: string, recipientBlindedId: string, data: Uint8Array) {
+  const { plaintext, senderSessionId } = decryptFromBlindedRecipient(id.edSk, fromHex(serverPubkey), fromHex(senderBlindedId), fromHex(recipientBlindedId), data);
+  return { ...decodeCommunityMessage(plaintext), senderSessionId };
 }
 
 /** A posted message's signature, by its sender's blinded key (15 or 25 IDs: plain Ed25519). */

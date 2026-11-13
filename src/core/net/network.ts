@@ -626,7 +626,7 @@ export class Network {
   async serverRequest(
     server: ServerDest,
     req: V4Request,
-    opts: { timeoutMs?: number; attempts?: number } = {}
+    opts: { timeoutMs?: number; attempts?: number; retryServerErrors?: boolean } = {}
   ): Promise<ServerOnionResult> {
     const attempts = opts.attempts ?? 3;
     let lastErr: unknown;
@@ -634,7 +634,7 @@ export class Network {
       try {
         const r = await this.serverRequestOnce(server, req, opts.timeoutMs);
         // 5xx from the destination may be transient; 4xx are final
-        if (r.code >= 500 && i < attempts - 1) {
+        if (r.code >= 500 && i < attempts - 1 && opts.retryServerErrors !== false) {
           lastErr = new Error(`server returned ${r.code}`);
           continue;
         }

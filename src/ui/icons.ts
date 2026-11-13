@@ -8,6 +8,7 @@ export {
   Camera,
   Check,
   CheckCheck,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   ChevronUp,
@@ -92,4 +93,10 @@ export {
   X,
   ZoomIn,
   ZoomOut,
+  Volume2,
+  VolumeOff,
+  BellOff,
+  ShieldPlus,
+  ShieldMinus,
+  MessageSquare,
 } from 'lucide-preact';

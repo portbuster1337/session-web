@@ -585,6 +585,22 @@ export function profileSetNtsExpiry(cfg: UserConfig, seconds: number): boolean {
   return cfg.update(d => setPositiveInt(d, 'e', seconds));
 }
 
+/** UserProfile::get_blinded_msgreqs: "Community Message Requests", or null when never set */
+export function profileGetBlindedMsgReqs(cfg: UserConfig): boolean | null {
+  const v = cfg.data.get('M');
+  return typeof v === 'number' ? v !== 0 : null;
+}
+
+/** UserProfile::set_blinded_msgreqs (null: unset); a change also dates the profile */
+export function profileSetBlindedMsgReqs(cfg: UserConfig, value: boolean | null, nowSeconds: number): boolean {
+  if (profileGetBlindedMsgReqs(cfg) === value) return false;
+  return cfg.update(d => {
+    if (value === null) d.delete('M');
+    else d.set('M', value ? 1 : 0);
+    d.set(int(d, 't') >= int(d, 'T') ? 't' : 'T', nowSeconds);
+  });
+}
+
 // =================================================================================== Contacts
 
 export type ExpirationModeName = 'off' | 'deleteAfterSend' | 'deleteAfterRead';

@@ -101,6 +101,30 @@ int main(int argc, char** argv) {
             auto ids = blind15_id(sid_of(sk), a[1]);
             std::cout << "from_sid=" << ids[0] << "\n";
             std::cout << "from_sid=" << ids[1] << "\n";
+        } else if (cmd == "blinded_encrypt") {  // sender_seed server_pk recipient_blinded_id message
+            auto sk = sk_from_seed(H(a[0]));
+            auto spk = H(a[1]);
+            auto rcpt = H(a[2]);
+            auto out = encrypt_for_blinded_recipient({sk.data(), 64}, S(spk), S(rcpt), S(H(a[3])));
+            std::cout << "ciphertext=" << X(out) << "\n";
+        } else if (cmd == "blinded_decrypt") {  // seed server_pk sender_id recipient_id ciphertext
+            auto sk = sk_from_seed(H(a[0]));
+            auto spk = H(a[1]);
+            auto snd = H(a[2]);
+            auto rcp = H(a[3]);
+            auto [plain, sender] = decrypt_from_blinded_recipient({sk.data(), 64}, S(spk), S(snd), S(rcp), S(H(a[4])));
+            std::cout << "plain=" << X(plain) << "\n";
+            std::cout << "sender=" << sender << "\n";
+        } else if (cmd == "community_inbox_encode") {  // sender_seed recipient_blinded_id server_pk content
+            auto sk = sk_from_seed(H(a[0]));
+            array_uc33 rcpt;
+            auto r = H(a[1]);
+            std::copy(r.begin(), r.end(), rcpt.begin());
+            array_uc32 spk;
+            auto p = H(a[2]);
+            std::copy(p.begin(), p.end(), spk.begin());
+            auto out = encode_for_community_inbox(S(H(a[3])), {sk.data(), 64}, rcpt, spk, std::nullopt);
+            std::cout << "payload=" << X(out) << "\n";
         } else if (cmd == "community_encode") {  // content
             auto out = encode_for_community(S(H(a[0])), std::nullopt);
             std::cout << "payload=" << X(out) << "\n";
@@ -316,6 +340,14 @@ int main(int argc, char** argv) {
                         up.set_nts_priority(to_priority(op.at("priority").get<int64_t>(), up.get_nts_priority()));
                     } else if (o == "nts_expiry") {
                         dynamic_cast<UserProfile&>(cfg).set_nts_expiry(std::chrono::seconds{op.at("seconds").get<int64_t>()});
+                    } else if (o == "blinded_msgreqs") {  // UserConfigWrapper::setEnableBlindedMsgRequest
+                        auto& up = dynamic_cast<UserProfile&>(cfg);
+                        out["t0"] = now_s();
+                        if (op.at("value").is_null()) up.set_blinded_msgreqs(std::nullopt);
+                        else up.set_blinded_msgreqs(op.at("value").get<bool>());
+                        out["t1"] = now_s();
+                        auto v = up.get_blinded_msgreqs();
+                        out["value"] = v ? nlohmann::json(*v) : nlohmann::json(nullptr);
                     } else if (o == "contact_set") {  // ContactsConfigWrapper::set
                         auto& c = dynamic_cast<Contacts&>(cfg);
                         auto contact = c.get_or_construct(id);

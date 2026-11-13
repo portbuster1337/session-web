@@ -1,20 +1,23 @@
 import { useEffect, useMemo, useState } from 'preact/hooks';
 import type { ComponentChild } from 'preact';
 import type { SessionClient } from '../client/client';
-import type { ExpirationMode, Message } from '../client/types';
+import type { ExpirationMode, Message, NotifySetting } from '../client/types';
 import { DEFAULT_DISAPPEAR_AFTER_READ, DEFAULT_DISAPPEAR_AFTER_SEND, DISAPPEAR_AFTER_READ_OPTIONS, DISAPPEAR_AFTER_SEND_OPTIONS, formatTimer } from '../client/types';
 import type { GroupMember } from '../core/groups';
 import { isSessionId } from '../core/keys';
 import { prepareAvatar } from '../client/media';
-import { Avatar, Confirm, Modal, QrCode, Spinner, Toggle, confirmDialog, toast, passwordStrength } from './components';
+import { Avatar, Confirm, Modal, QrCode, Spinner, Toggle, confirmDialog, showDialog, toast, passwordStrength } from './components';
 import { useCachedUrl, useClient } from './hooks';
-import { communityErrorText, conversationActions, showNicknameDialog, showUnblockDialog } from './actions';
-import { isCommunityId } from '../core/sogs';
+import { communityErrorText, conversationActions, showBanDialog, showNicknameDialog, showUnblockDialog } from './actions';
+import { isBlindedId, isCommunityId } from '../core/sogs';
 import type { DefaultRoom } from '../client/communities';
 import { sniffMime } from '../client/media';
 import { t, tStripped } from './strings';
 import {
   Bell,
+  ShieldMinus,
+  ShieldPlus,
+  UserRoundCheck,
   Camera,
   Copy,
   Crown,
@@ -29,6 +32,7 @@ import {
   Shield,
   ShieldCheck,
   StickyNote,
+  MessageSquare,
   Timer,
   Trash2,
   UserMinus,
@@ -271,6 +275,268 @@ export function InviteToCommunityDialog(props: { client: SessionClient; convoId:
   );
 }
 
+/** names for "… was promoted to Admin." and the like (session-desktop getPromotedGroupUpdateChangeStr) */
+function namesArgs(client: SessionClient, ids: Array<string>) {
+  const names = ids.map(x => client.authorName(x));
+  return { name: names[0] ?? '', other_name: names[1] ?? '', count: Math.max(0, names.length - 1) };
+}
+
+/** session-desktop AddModeratorsDialog: Account IDs (or blinded IDs), separated by commas, up to 20 */
+export function AddAdminsDialog(props: { client: SessionClient; convoId: string; onClose: () => void }) {
+  const { client, convoId } = props;
+  const [value, setValue] = useState('');
+  const [busy, setBusy] = useState(false);
+  const ids = value
+    .split(',')
+    .map(x => x.trim().toLowerCase())
+    .filter(Boolean);
+  const add = async () => {
+    if (!ids.length || ids.some(x => !/^(05|15|25)[0-9a-f]{64}$/.test(x))) {
+      toast(tStripped('accountIdErrorInvalid'), 'error');
+      return;
+    }
+    setBusy(true);
+    try {
+      await client.communities.setAdmins(convoId, ids, true);
+      const a = namesArgs(client, ids);
+      toast(tStripped(ids.length === 1 ? 'adminPromotedToAdmin' : ids.length === 2 ? 'adminTwoPromotedToAdmin' : 'adminMorePromotedToAdmin', a));
+      setValue('');
+      props.onClose();
+    } catch (e) {
+      toast((e as Error).message, 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal title={tStripped('addAdminOther')} onClose={props.onClose}>
+      <p class="muted confirm-text">{t('addAdminsDescription')}</p>
+      <input
+        class="input mono"
+        placeholder={tStripped('accountId')}
+        value={value}
+        disabled={busy}
+        onInput={e => setValue((e.target as HTMLInputElement).value)}
+        onKeyDown={e => e.key === 'Enter' && void add()}
+        autoFocus
+        data-testid="add-admins-input"
+      />
+      <div class="row-end">
+        <button class="btn ghost" onClick={props.onClose}>
+          Cancel
+        </button>
+        <button class="btn primary" disabled={busy || !value.trim() || ids.length > 20} onClick={() => void add()} data-testid="add-admins-confirm-button">
+          {busy ? <Spinner small /> : tStripped('add')}
+        </button>
+      </div>
+    </Modal>
+  );
+}
+
+/** session-desktop RemoveModeratorsDialog: the room's admins and moderators, to pick from */
+export function RemoveAdminsDialog(props: { client: SessionClient; convoId: string; onClose: () => void }) {
+  const { client, convoId } = props;
+  useClient(client);
+  const r = client.communities.get(convoId);
+  const [picked, setPicked] = useState<Set<string>>(new Set());
+  const [busy, setBusy] = useState(false);
+  const me = r ? client.communities.ourId(r) : '';
+  const mods = r ? [...new Set([...r.admins, ...r.moderators])].filter(x => x !== me) : [];
+  return (
+    <Modal title={tStripped('adminRemove')} onClose={props.onClose}>
+      {mods.length ? (
+        <div class="picker-list">
+          {mods.map(id => (
+            <label class="picker-row" key={id}>
+              <input
+                type="checkbox"
+                checked={picked.has(id)}
+                onChange={() => {
+                  const n = new Set(picked);
+                  if (n.has(id)) n.delete(id);
+                  else n.add(id);
+                  setPicked(n);
+                }}
+              />
+              <Avatar client={client} id={id} size={32} name={client.authorName(id)} />
+              <span class="grow">
+                {client.authorName(id)}
+                <span class="block muted small mono">{`${id.slice(0, 10)}…`}</span>
+              </span>
+            </label>
+          ))}
+        </div>
+      ) : (
+        <p class="muted">{tStripped('adminRemoveCommunityNone')}</p>
+      )}
+      <div class="row-end">
+        <button class="btn ghost" onClick={props.onClose} disabled={busy}>
+          Cancel
+        </button>
+        <button
+          class="btn danger"
+          disabled={busy || !picked.size}
+          data-testid="remove-admins-confirm-button"
+          onClick={async () => {
+            setBusy(true);
+            const ids = [...picked];
+            try {
+              await client.communities.setAdmins(convoId, ids, false);
+              toast(tStripped(ids.length === 1 ? 'adminRemovedUser' : ids.length === 2 ? 'adminRemovedUserOther' : 'adminRemovedUserMultiple', namesArgs(client, ids)));
+              props.onClose();
+            } catch (e) {
+              toast((e as Error).message, 'error');
+              setBusy(false);
+            }
+          }}
+        >
+          {busy ? <Spinner small /> : tStripped('remove')}
+        </button>
+      </div>
+    </Modal>
+  );
+}
+
+/** session-desktop UpdateConversationDetailsDialog (community) and its picture (EditProfilePictureModal) */
+export function EditCommunityDialog(props: { client: SessionClient; convoId: string; onClose: () => void }) {
+  const { client, convoId } = props;
+  const r = client.communities.get(convoId);
+  const [name, setName] = useState(r?.name ?? '');
+  const [description, setDescription] = useState(r?.description ?? '');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  if (!r) return null;
+  const nameBytes = new TextEncoder().encode(name.trim()).length;
+  const descBytes = new TextEncoder().encode(description.trim()).length;
+  const nameError = !name.trim() ? tStripped('communityNameEnterPlease') : nameBytes > 100 ? tStripped('updateCommunityInformationEnterShorterName') : null;
+  const descError = descBytes > 600 ? tStripped('updateCommunityInformationEnterShorterDescription') : null;
+  return (
+    <Modal title={tStripped('updateCommunityInformation')} onClose={props.onClose}>
+      <div class="profile-head">
+        <ViewableAvatar client={client} id={convoId} size={72} name={r.name} />
+        <label class="btn ghost small with-icon file-btn">
+          <Camera size={16} /> Change picture
+          <input
+            type="file"
+            accept="image/*"
+            hidden
+            data-testid="community-image-input"
+            onChange={async e => {
+              const input = e.target as HTMLInputElement;
+              const f = input.files?.[0];
+              input.value = '';
+              if (!f) return;
+              setBusy(true);
+              try {
+                const p = await prepareAvatar(f);
+                await client.communities.setRoomImage(convoId, p.data);
+                toast('Picture updated');
+              } catch (err) {
+                toast((err as Error).message, 'error');
+              } finally {
+                setBusy(false);
+              }
+            }}
+          />
+        </label>
+      </div>
+      <p class="muted small">{tStripped('updateCommunityInformationDescription')}</p>
+      <input class="input" placeholder={tStripped('communityNameEnter')} value={name} onInput={e => setName((e.target as HTMLInputElement).value)} data-testid="community-name-input" />
+      {nameError && name !== r.name && <div class="error-text small">{nameError}</div>}
+      <textarea
+        class="input"
+        rows={4}
+        placeholder={tStripped('communityDescriptionEnter')}
+        value={description}
+        onInput={e => setDescription((e.target as HTMLTextAreaElement).value)}
+        data-testid="community-description-input"
+      />
+      {descError && <div class="error-text small">{descError}</div>}
+      {error && <div class="error-text small">{error}</div>}
+      <div class="row-end">
+        <button class="btn ghost" onClick={props.onClose} disabled={busy}>
+          Cancel
+        </button>
+        <button
+          class="btn primary"
+          disabled={busy || !!nameError || !!descError || (name.trim() === r.name && description.trim() === (r.description ?? ''))}
+          data-testid="community-update-button"
+          onClick={async () => {
+            setBusy(true);
+            setError(null);
+            try {
+              await client.communities.updateRoom(convoId, { name: name.trim() !== r.name ? name : undefined, description: description.trim() !== (r.description ?? '') ? description : undefined });
+              props.onClose();
+            } catch (e) {
+              setError((e as Error).message);
+              setBusy(false);
+            }
+          }}
+        >
+          {busy ? <Spinner small /> : tStripped('save')}
+        </button>
+      </div>
+    </Modal>
+  );
+}
+
+/**
+ * session-desktop UserProfileModal of a community member: their name and picture, their blinded
+ * ID (or Account ID, once known), and "Message" (unless they take no message requests).
+ */
+export function MemberProfileDialog(props: { client: SessionClient; roomId: string; id: string; onClose: () => void; onOpen: (convoId: string) => void }) {
+  const { client, roomId, id } = props;
+  useClient(client);
+  const known = client.communities.resolveBlinded(id);
+  const shown = known ?? id;
+  const name = known ? client.displayName(known) : client.authorName(id);
+  const blocked = !known && !client.communities.takesRequests(id);
+  const me = client.isMe(id);
+  return (
+    <Modal title="" onClose={props.onClose} class="member-profile">
+      <div class="profile-head">
+        <ViewableAvatar client={client} id={id} size={96} name={name} />
+        <div class="name" data-testid="member-profile-name">
+          {name}
+        </div>
+        <span class="pill small">{known ? tStripped('accountId') : tStripped('blindedId')}</span>
+        <div class="mono small break selectable center-text" data-testid="member-profile-id">
+          {shown}
+        </div>
+        {!known && <p class="muted small center-text">{tStripped('tooltipBlindedIdCommunities')}</p>}
+        {blocked && (
+          <p class="muted small center-text" data-testid="message-requests-turned-off">
+            {t('messageRequestsTurnedOff', { name })}
+          </p>
+        )}
+      </div>
+      {!me && (
+        <div class="row-center">
+          <button
+            class="btn primary with-icon"
+            disabled={blocked}
+            data-testid="new-session-conversation"
+            onClick={() => {
+              try {
+                props.onOpen(client.startBlindedConversation(roomId, id));
+              } catch (e) {
+                toast((e as Error).message, 'error');
+              }
+            }}
+          >
+            <MessageSquare size={16} /> {tStripped('message')}
+          </button>
+          {known && (
+            <button class="btn ghost with-icon" onClick={() => void copyText(known).then(() => toast(tStripped('copied')))}>
+              <Copy size={16} /> Copy
+            </button>
+          )}
+        </div>
+      )}
+    </Modal>
+  );
+}
+
 /** a community's details in its settings: members, description, its URL, our blinded ID there */
 function CommunitySettings(props: { client: SessionClient; convoId: string }) {
   const { client, convoId } = props;
@@ -293,6 +559,64 @@ function CommunitySettings(props: { client: SessionClient; convoId: string }) {
         {me} <Copy size={14} />
       </button>
       {!r.write && <p class="muted small">{tStripped('permissionsWriteCommunity')}</p>}
+      <CommunityAdminSettings client={client} convoId={convoId} />
+    </section>
+  );
+}
+
+/** session-desktop CommunityAdminActions ("Admin Settings"): bans for moderators; admins also promote and demote */
+function CommunityAdminSettings(props: { client: SessionClient; convoId: string }) {
+  const { client, convoId } = props;
+  if (!client.communities.isModerator(convoId)) return null;
+  const admin = client.communities.isAdmin(convoId);
+  return (
+    <div class="admin-settings" data-testid="community-admin-settings">
+      <h3 class="small">{tStripped('adminSettings')}</h3>
+      <div class="actions-section">
+        <button class="btn ghost with-icon" onClick={() => showBanDialog(client, convoId, 'ban')} data-testid="ban-user-menu-option">
+          <UserRoundX size={16} /> {tStripped('banUser')}
+        </button>
+        <button class="btn ghost with-icon" onClick={() => showBanDialog(client, convoId, 'unban')} data-testid="unban-user-menu-option">
+          <UserRoundCheck size={16} /> {tStripped('banUnbanUser')}
+        </button>
+        {admin && (
+          <>
+            <button class="btn ghost with-icon" onClick={() => showDialog(close => <AddAdminsDialog client={client} convoId={convoId} onClose={close} />)} data-testid="add-admins-menu-option">
+              <ShieldPlus size={16} /> {tStripped('addAdminOther')}
+            </button>
+            <button class="btn ghost with-icon" onClick={() => showDialog(close => <RemoveAdminsDialog client={client} convoId={convoId} onClose={close} />)} data-testid="remove-admins-menu-option">
+              <ShieldMinus size={16} /> {tStripped('adminRemove')}
+            </button>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/** session-desktop NotificationForConversationModal: All Messages, Mentions Only, Mute */
+function NotificationSettings(props: { client: SessionClient; convoId: string }) {
+  const { client, convoId } = props;
+  if (!client.canSetNotify(convoId)) return null;
+  const current = client.notifySetting(convoId);
+  const options: Array<[NotifySetting, string]> = [
+    ['all', tStripped('notificationsAllMessages')],
+    ['mentions_only', tStripped('notificationsMentionsOnly')],
+    ['disabled', tStripped('notificationsMute')],
+  ];
+  return (
+    <section class="settings-section" data-testid="notification-settings">
+      <h3 class="with-icon">
+        <Bell size={18} /> {tStripped('sessionNotifications')}
+      </h3>
+      <div class="radio-list" role="radiogroup">
+        {options.map(([value, label]) => (
+          <label class="radio-row" key={value}>
+            <input type="radio" name="notify" checked={current === value} onChange={() => client.setNotify(convoId, value)} data-testid={`notifications-${value}`} />
+            <span>{label}</span>
+          </label>
+        ))}
+      </div>
     </section>
   );
 }
@@ -810,6 +1134,7 @@ export function ConversationSettings(props: { client: SessionClient; convoId: st
   if (!convo) return null;
   const group = isGroup(convoId);
   const community = isCommunityId(convoId);
+  const blinded = isBlindedId(convoId);
   const nts = convoId === client.sessionId;
   const name = client.displayName(convoId);
   const gone = () => {
@@ -826,22 +1151,41 @@ export function ConversationSettings(props: { client: SessionClient; convoId: st
         <ViewableAvatar client={client} id={convoId} size={72} name={name} />
         <div class="name with-icon" data-testid="settings-name">
           {name}
+          {community && client.communities.isAdmin(convoId) && (
+            <button
+              class="icon-btn small"
+              title={tStripped('updateCommunityInformation')}
+              aria-label={tStripped('updateCommunityInformation')}
+              data-testid="edit-community-details"
+              onClick={() => showDialog(close => <EditCommunityDialog client={client} convoId={convoId} onClose={close} />)}
+            >
+              <Pencil size={16} />
+            </button>
+          )}
           {canNickname && (
             <button class="icon-btn small" title="Set Nickname" aria-label="Set Nickname" onClick={() => showNicknameDialog(client, convoId)}>
               <UserRoundPen size={16} />
             </button>
           )}
         </div>
-        {!group && !community && !nts && (
+        {!group && !community && !nts && !blinded && (
           <button class="mono small break link-btn with-icon" title="Copy Account ID" onClick={() => void copyText(convoId).then(() => toast('Copied'))}>
             {convoId} <Copy size={14} />
           </button>
         )}
+        {blinded && (
+          <>
+            <span class="pill small">{tStripped('blindedId')}</span>
+            <span class="mono small break selectable center-text">{convoId}</span>
+            <span class="muted small center-text">{tStripped('tooltipBlindedIdCommunities')}</span>
+          </>
+        )}
       </div>
       {group && <GroupSettings client={client} groupId={convoId} />}
       {community && <CommunitySettings client={client} convoId={convoId} />}
+      <NotificationSettings client={client} convoId={convoId} />
       <DisappearingSettings client={client} convoId={convoId} />
-      {!group && !community && !nts && (
+      {!group && !community && !nts && !blinded && (
         <section class="settings-section">
           <Toggle
             label="Auto-download Attachments"
@@ -1020,6 +1364,15 @@ function PrivacyTab(props: { client: SessionClient }) {
           onChange={v => client.updateSettings({ stripMetadata: v })}
         />
         <p class="muted small">Media and files from a 1:1 chat are only downloaded after you choose to download them (or turn on “Auto-download Attachments” for that chat).</p>
+      </section>
+      <section class="settings-section">
+        <h3 class="small">{tStripped('sessionMessageRequests')}</h3>
+        <Toggle
+          label={tStripped('messageRequestsCommunities')}
+          hint={tStripped('messageRequestsCommunitiesDescription')}
+          checked={s.communityMessageRequests}
+          onChange={v => client.setCommunityMessageRequests(v)}
+        />
       </section>
       <section class="settings-section">
         <h3 class="with-icon">

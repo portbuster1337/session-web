@@ -13,7 +13,7 @@ import { acceptRequest, showDeclineDialog, showUnblockDialog } from './actions';
 import { previewText } from './systemText';
 import { t, tStripped } from './strings';
 import { formatBytes, formatDay, isGroup } from './util';
-import { isCommunityId } from '../core/sogs';
+import { isBlindedId, isCommunityId } from '../core/sogs';
 import { ArrowLeft, EllipsisVertical, FileText, Mic, Paperclip, SendHorizontal, Smile, Timer, Trash2, X } from './icons';
 
 export function ConversationView(props: { client: SessionClient; convoId: string; onBack: () => void; onClosed: () => void }) {
@@ -73,8 +73,10 @@ export function ConversationView(props: { client: SessionClient; convoId: string
           : '';
   const canWrite = !(gInfo && (gInfo.kicked || gInfo.destroyed));
   const canAttach = client.canSendAttachments(convoId);
-  // a community without the write permission: the composer stays, disabled (session-desktop permissionsWriteCommunity)
-  const readOnly = community && !client.canWrite(convoId);
+  // a community without the write permission, or someone of one who takes no message requests: the
+  // composer stays, disabled (session-desktop permissionsWriteCommunity, messageRequestsTurnedOff)
+  const blinded = isBlindedId(convoId);
+  const readOnly = (community || blinded) && !client.canWrite(convoId);
 
   // every photo and video of the conversation, in order (also those still downloading), except
   // those of messages whose media is only downloaded after "Click to download media"
@@ -207,6 +209,7 @@ export function ConversationView(props: { client: SessionClient; convoId: string
           onClearQuote={() => setQuote(null)}
           blocked={blocked}
           readOnly={readOnly}
+          readOnlyText={blinded ? tStripped('messageRequestsTurnedOff', { name: title }) : undefined}
           canAttach={canAttach}
           apiRef={composerRef}
         />
@@ -252,6 +255,9 @@ function EmptyNotice(props: { client: SessionClient; convoId: string }) {
     text = t('noteToSelfEmpty');
   } else if (isCommunityId(convoId)) {
     text = t('conversationsEmpty', { conversation_name: name });
+  } else if (isBlindedId(convoId) && !client.communities.takesRequests(convoId)) {
+    // session-desktop useGetMessageDetailsForNoMessages: privateBlindedAndBlockingMsgReqs
+    text = t('messageRequestsTurnedOff', { name });
   } else if (client.isIncomingRequest(convoId)) {
     return null;
   } else {
@@ -320,6 +326,7 @@ function Composer(props: {
   onClearQuote: () => void;
   blocked: boolean;
   readOnly?: boolean;
+  readOnlyText?: string;
   canAttach: boolean;
   apiRef: { current: { addFiles: (f: Array<File>) => void } | null };
 }) {
@@ -527,7 +534,7 @@ function Composer(props: {
                 ref={inputRef}
                 class="composer-input"
                 rows={1}
-                placeholder={props.blocked ? tStripped('blockBlockedDescription') : props.readOnly ? tStripped('permissionsWriteCommunity') : 'Message'}
+                placeholder={props.blocked ? tStripped('blockBlockedDescription') : props.readOnly ? (props.readOnlyText ?? tStripped('permissionsWriteCommunity')) : 'Message'}
                 disabled={disabled}
                 value={text}
                 maxLength={2000}

@@ -3,11 +3,12 @@
 import { useState } from 'preact/hooks';
 import type { SessionClient } from '../client/client';
 import { isGroupId } from '../core/groups';
-import { isCommunityId } from '../core/sogs';
+import { isBlindedId, isCommunityId } from '../core/sogs';
 import { Modal, confirmDialog, showDialog, toast, type MenuItem } from './components';
 import { t, tStripped } from './strings';
 import { copyText } from './util';
-import { Copy, Eraser, Eye, EyeOff, LogOut, Mail, MailOpen, Pin, PinOff, Trash2, UserRoundCheck, UserRoundPen, UserRoundPlus, UserRoundX } from './icons';
+import { Bell, Copy, Eraser, Eye, EyeOff, LogOut, Mail, MailOpen, Pin, PinOff, Trash2, UserRoundCheck, UserRoundPen, UserRoundPlus, UserRoundX, Volume2, VolumeOff } from './icons';
+import type { NotifySetting } from '../client/types';
 import { InviteToCommunityDialog } from './dialogs';
 
 export function showBlockDialog(client: SessionClient, id: string, onDone?: () => void) {
@@ -117,6 +118,26 @@ function NicknameDialog(props: { client: SessionClient; id: string; onClose: () 
       </form>
     </Modal>
   );
+}
+
+/** session-desktop NotificationForConvoMenuItem: All Messages, Mentions Only, Mute (the one set is greyed) */
+export function notificationsItem(client: SessionClient, id: string): MenuItem | null {
+  if (!client.canSetNotify(id)) return null;
+  const current = client.notifySetting(id);
+  const opt = (value: NotifySetting, label: string, icon: MenuItem['icon']): MenuItem => ({
+    key: `notify-${value}`,
+    label,
+    icon,
+    disabled: current === value,
+    onSelect: () => client.setNotify(id, value),
+  });
+  return {
+    key: 'notifications',
+    label: tStripped('sessionNotifications'),
+    icon: current === 'disabled' ? VolumeOff : current === 'mentions_only' ? Bell : Volume2,
+    onSelect: () => undefined,
+    children: [opt('all', tStripped('notificationsAllMessages'), Volume2), opt('mentions_only', tStripped('notificationsMentionsOnly'), Bell), opt('disabled', tStripped('notificationsMute'), VolumeOff)],
+  };
 }
 
 /** session-desktop useShowLeaveCommunityCb */
@@ -260,6 +281,8 @@ function communityActions(client: SessionClient, id: string, ctx: ActionContext)
     { key: 'pin', label: pinned ? 'Unpin' : 'Pin', icon: pinned ? PinOff : Pin, onSelect: () => client.setPinned(id, !pinned) },
     { key: 'copy-url', label: tStripped('communityUrlCopy'), icon: Copy, onSelect: () => copyCommunityUrl(client, id) },
   ];
+  const notifications = notificationsItem(client, id);
+  if (notifications) items.push(notifications);
   if (unread) items.push({ key: 'mark-read', label: 'Mark read', icon: MailOpen, onSelect: () => client.markRead(id) });
   else items.push({ key: 'mark-unread', label: 'Mark unread', icon: Mail, onSelect: () => client.setMarkedUnread(id, true) });
   items.push({ key: 'invite', label: tStripped('membersInvite'), icon: UserRoundPlus, onSelect: () => showDialog(close => <InviteToCommunityDialog client={client} convoId={id} onClose={close} />) });
@@ -307,7 +330,10 @@ export function conversationActions(client: SessionClient, id: string, ctx: Acti
     items.push({ key: 'pin', label: pinned ? 'Unpin' : 'Pin', icon: pinned ? PinOff : Pin, onSelect: () => client.setPinned(id, !pinned) });
   }
   if (incoming) items.push({ key: 'accept', label: 'Accept', icon: UserRoundCheck, onSelect: () => acceptRequest(client, id) });
-  if (isPrivate) items.push({ key: 'copy-id', label: 'Copy Account ID', icon: Copy, onSelect: () => void copyText(id).then(() => toast('Copied')) });
+  // (session-desktop useCopyAccountId: not for blinded IDs)
+  if (isPrivate && !isBlindedId(id)) items.push({ key: 'copy-id', label: 'Copy Account ID', icon: Copy, onSelect: () => void copyText(id).then(() => toast('Copied')) });
+  const notifications = ctx.inRequests ? null : notificationsItem(client, id);
+  if (notifications) items.push(notifications);
   if (!incoming && unread) items.push({ key: 'mark-read', label: 'Mark read', icon: MailOpen, onSelect: () => client.markRead(id) });
   if (!ctx.inRequests && !unread && (!isPrivate || friend)) items.push({ key: 'mark-unread', label: 'Mark unread', icon: Mail, onSelect: () => client.setMarkedUnread(id, true) });
   if (!isMe && isPrivate && friend) items.push({ key: 'nickname', label: 'Set Nickname', icon: UserRoundPen, onSelect: () => showNicknameDialog(client, id) });
@@ -343,7 +369,8 @@ export function conversationActions(client: SessionClient, id: string, ctx: Acti
         }),
     });
   }
-  if (!isMe && isPrivate && !incoming) {
+  // (session-desktop useShowBlockUnblock: not for blinded IDs)
+  if (!isMe && isPrivate && !incoming && !isBlindedId(id)) {
     items.push(
       c.blocked
         ? { key: 'unblock', label: 'Unblock', icon: UserRoundCheck, onSelect: () => showUnblockDialog(client, id) }
@@ -372,7 +399,7 @@ export function conversationActions(client: SessionClient, id: string, ctx: Acti
           },
         }),
     });
-    items.push({
+    if (!isBlindedId(id)) items.push({
       key: 'delete-contact',
       label: 'Delete Contact',
       icon: UserRoundX,

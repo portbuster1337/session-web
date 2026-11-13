@@ -121,14 +121,26 @@ Join a community from the **+** menu (Join Community): paste its link
 (new messages, deletions, reactions, room details and permissions); messages are only shown when
 signed by their sender. You can post text, photos, videos, voice messages and files (if the room
 allows it), reply, react (the server's counts, with who reacted as far as it lists them),
-delete your messages, invite contacts, and leave. Moderators can also delete anyone's messages and
-ban or unban people (with "Ban and Delete All"). Joined communities, their pinning and how far you
-read them are kept in the synced user configs, so they appear on your other devices, and the
-official apps' communities appear here.
+mention people, delete your messages, invite contacts, and leave. Moderators can also delete
+anyone's messages, ban or unban people (with "Ban and Delete All") and clear a reaction (right
+click on it); admins promote and demote admins ("Add Admins", "Remove Admins", or from a message)
+and change the community's name, description and picture. Joined communities, their pinning and
+how far you read them are kept in the synced user configs, so they appear on your other devices,
+and the official apps' communities appear here.
 
-Not supported yet: message requests from community members (blinded messages; posts say that you
-do not take them, like the official apps' default), managing moderators and editing a room's
-details.
+**Message requests from community members** (Settings → Privacy → Community Message Requests,
+synced with the account like in the official apps; off by default): click someone's picture or
+name in a community to see their profile and send them a message. It goes to their inbox on that
+server, encrypted for their blinded ID (`src/core/blinding.ts`, libsession's
+`encrypt_for_blinded_recipient`), and tells them your Account ID; they see it as a message
+request. Once they answer (through the Session network, as usual), the two chats become one. What
+you sent comes back on your other devices from the server's outbox. People who do not take
+message requests say so in their posts, and then cannot be written to. Session's own server does
+not deliver these messages (it answers 404); other community servers do.
+
+**Notifications per chat** (the chat's menu, or its settings): All Messages, Mentions Only
+(mentions of you, and replies to you) or Mute; muted chats are not counted as unread. Like Session
+Desktop's, the choice is kept on this device.
 
 ## Running it yourself
 
@@ -167,7 +179,7 @@ apps, so it works in them and vice versa.
 | `src/core/vault.ts` | the encrypted local storage: accounts, passwords, duress passwords |
 | `src/client/accounts.ts` | several accounts in one browser, duress passwords, decoy accounts, account lists |
 | `src/client/session.ts` | the accounts open at once (the account sidebar) |
-| `src/client/communities.ts` | communities: joining, polling, posting, files, reactions, moderation |
+| `src/client/communities.ts` | communities: joining, polling, posting, files, reactions, moderation, inbox and outbox |
 | `src/client/` | the client: messages, requests, groups, sync, media |
 | `src/ui/` | the Preact UI |
 | `server/relay.mjs` | the zero-dependency Wisp relay and static file server |
@@ -189,10 +201,13 @@ Session Desktop uses), builds it and writes `/tmp/opencode/oracle` (set `WORK` /
 
 The browser test drives Chromium profiles through the production build on the live network. It
 covers message requests, text, photos, videos and forwarding, reactions, disappearing messages,
-groups, communities (joining one of Session's, invitations, leaving), locking (and checks that
-IndexedDB only holds ciphertext), signing in on a new browser (profile, contacts, groups,
-communities and history come back), themes, several accounts in one browser, and both kinds of
-duress password (including that deleted chats do not come back when signing in again).
+groups, communities (joining one of Session's, notifications, members' profiles, invitations,
+leaving), locking (and checks that IndexedDB only holds ciphertext), signing in on a new browser
+(profile, settings, contacts, groups, communities and history come back), themes, several accounts
+in one browser, and both kinds of duress password (including that deleted chats do not come back
+when signing in again). Messages to community members by blinded ID are tested on the live
+network between two test accounts (`test/network/communities.test.ts`), on a community server
+that delivers them.
 
 ## Codeberg Pages
 

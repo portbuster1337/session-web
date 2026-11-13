@@ -96,3 +96,109 @@ export function blind15IdsOf(sessionId: string, serverPk: Uint8Array): [string, 
   neg[31] ^= 0x80;
   return [`15${toHex(kA)}`, `15${toHex(neg)}`];
 }
+
+// ------------------------------------------------------- messages to blinded IDs (community inboxes)
+//
+// session_encrypt.cpp encrypt_for_blinded_recipient / decrypt_from_blinded_recipient (15 blinding):
+// someone met in a community is written to through that server's inbox, knowing only their blinded
+// ID. The message carries the sender's real Ed25519 key, so the recipient learns their Account ID.
+
+const BLINDED_ENCRYPT_VERSION = 0;
+
+function equalBytes(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  let d = 0;
+  for (let i = 0; i < a.length; i++) d |= a[i] ^ b[i];
+  return d === 0;
+}
+
+/** blinded15_id_from_ed: 0x15 || k·A of an Ed25519 public key (33 bytes) */
+function blinded15IdFromEd(edPk: Uint8Array, serverPk: Uint8Array): Uint8Array {
+  const out = new Uint8Array(33);
+  out[0] = 0x15;
+  out.set(sodium().crypto_scalarmult_ed25519_noclamp(blind15Factor(serverPk), edPk), 1);
+  return out;
+}
+
+/**
+ * blinded_shared_secret: BLAKE2b-256(a·jB || sender || recipient), where kA is our blinded ID and
+ * jB theirs (33 bytes each); the sender's key comes first, whoever computes it.
+ */
+function blindedSharedSecret(edSk: Uint8Array, kA: Uint8Array, jB: Uint8Array, serverPk: Uint8Array, sending: boolean): Uint8Array {
+  if (serverPk.length !== 32) throw new Error('Invalid server_pk: expected 32 bytes');
+  if (kA.length !== 33) throw new Error('Invalid local blinded id: expected 33 bytes');
+  if (jB.length !== 33) throw new Error('Invalid remote blinded id: expected 33 bytes');
+  if (kA[0] !== 0x15 || jB[0] !== 0x15) throw new Error('Both ids must start with the same 0x15 prefix');
+  const s = sodium();
+  // (for 15 blinding a itself: j = k, so there is no double blinding)
+  const a = s.crypto_sign_ed25519_sk_to_curve25519(edSk);
+  const shared = s.crypto_scalarmult_ed25519_noclamp(a, jB.subarray(1));
+  a.fill(0);
+  const sender = sending ? kA.subarray(1) : jB.subarray(1);
+  const recipient = sending ? jB.subarray(1) : kA.subarray(1);
+  const key = s.crypto_generichash(32, concat(shared, sender, recipient), null);
+  shared.fill(0);
+  return key;
+}
+
+/** encrypt_for_blinded_recipient: 0x00 || XChaCha20-Poly1305(message || A) || nonce */
+export function encryptForBlindedRecipient(edSk: Uint8Array, serverPk: Uint8Array, recipientBlindedId: Uint8Array, message: Uint8Array, nonce?: Uint8Array): Uint8Array {
+  if (edSk.length !== 64) throw new Error('Invalid ed25519_privkey: expected 64 bytes');
+  if (recipientBlindedId.length !== 33) throw new Error('Invalid recipient_blinded_id: expected 33 bytes');
+  if (recipientBlindedId[0] !== 0x15) throw new Error('Invalid recipient_blinded_id: must start with 0x15');
+  const s = sodium();
+  const { pk, sk } = blind15KeyPair(edSk, serverPk);
+  sk.fill(0);
+  const ours = new Uint8Array(33);
+  ours[0] = 0x15;
+  ours.set(pk, 1);
+  const key = blindedSharedSecret(edSk, ours, recipientBlindedId, serverPk, true);
+  const n = nonce ?? s.randombytes_buf(s.crypto_aead_xchacha20poly1305_ietf_NPUBBYTES);
+  const ct = s.crypto_aead_xchacha20poly1305_ietf_encrypt(concat(message, edSk.subarray(32)), null, null, n, key);
+  key.fill(0);
+  return concat(Uint8Array.of(BLINDED_ENCRYPT_VERSION), ct, n);
+}
+
+/**
+ * decrypt_from_blinded_recipient: a message to or from a blinded ID (our inbox, or our outbox),
+ * and the Account ID of its sender, checked against the blinded ID it was sent from.
+ */
+export function decryptFromBlindedRecipient(
+  edSk: Uint8Array,
+  serverPk: Uint8Array,
+  senderId: Uint8Array,
+  recipientId: Uint8Array,
+  ciphertext: Uint8Array
+): { plaintext: Uint8Array; senderSessionId: string } {
+  if (edSk.length !== 64) throw new Error('Invalid ed25519_privkey: expected 64 bytes');
+  const s = sodium();
+  const NONCE = s.crypto_aead_xchacha20poly1305_ietf_NPUBBYTES;
+  const TAG = s.crypto_aead_xchacha20poly1305_ietf_ABYTES;
+  if (ciphertext.length < NONCE + 1 + TAG) throw new Error('Invalid ciphertext: too short to contain valid encrypted data');
+  if (recipientId.length !== 33 || senderId.length !== 33) throw new Error('Invalid blinded id: expected 33 bytes');
+  const ours = blinded15IdFromEd(edSk.subarray(32), serverPk);
+  const key = equalBytes(senderId, ours) ? blindedSharedSecret(edSk, senderId, recipientId, serverPk, true) : blindedSharedSecret(edSk, recipientId, senderId, serverPk, false);
+  if (ciphertext[0] !== BLINDED_ENCRYPT_VERSION) throw new Error(`Invalid ciphertext: version is not ${BLINDED_ENCRYPT_VERSION}`);
+  const msgSize = ciphertext.length - TAG - 1 - NONCE;
+  if (msgSize < 32) throw new Error('Invalid ciphertext: innerBytes too short');
+  let buf: Uint8Array;
+  try {
+    buf = s.crypto_aead_xchacha20poly1305_ietf_decrypt(null, ciphertext.subarray(1, 1 + msgSize + TAG), null, ciphertext.subarray(ciphertext.length - NONCE), key);
+  } catch {
+    throw new Error('Decryption failed');
+  } finally {
+    key.fill(0);
+  }
+  // the last 32 bytes are the sender's (unblinded) Ed25519 key
+  const senderEdPk = buf.slice(buf.length - 32);
+  const senderX = s.crypto_sign_ed25519_pk_to_curve25519(senderEdPk);
+  const extracted = blinded15IdFromEd(senderEdPk, serverPk);
+  let matched = equalBytes(senderId, extracted);
+  if (!matched) {
+    // (libsession tries "the negative" the same way)
+    extracted[31] ^= 0x80;
+    matched = equalBytes(senderId, extracted);
+  }
+  if (!matched) throw new Error('Blinded sender id does not match the actual sender');
+  return { plaintext: buf.slice(0, buf.length - 32), senderSessionId: `05${toHex(senderX)}` };
+}

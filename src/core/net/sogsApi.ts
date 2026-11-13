@@ -41,18 +41,24 @@ export type SogsResponse = { code: number; body: Uint8Array; json: unknown; head
 
 export async function sogsRequest(net: Network, id: Identity, server: SogsServer, req: SogsRequest): Promise<SogsResponse> {
   const body = req.json !== undefined ? JSON.stringify(req.json) : (req.bytes ?? null);
-  const headers: Record<string, string> = {};
-  if (req.json !== undefined) headers['Content-Type'] = 'application/json';
-  else if (req.bytes) headers['Content-Type'] = 'application/octet-stream';
-  if (!req.anonymous) Object.assign(headers, sogsHeaders(id, server.pubkey, { method: req.method, path: req.path, body }, Math.floor(net.now() / 1000)));
-  const r = await net.serverRequest(serverDest(server), { method: req.method, endpoint: req.path, headers, body }, { timeoutMs: req.timeoutMs ?? 20000, attempts: req.attempts ?? 3 });
-  let json: unknown;
-  try {
-    json = r.body.length ? JSON.parse(fromUtf8(r.body)) : undefined;
-  } catch {
-    json = undefined;
+  // Each try of the onion request carries the same signature (like session-desktop): a server that
+  // got it already refuses it again (nonces are used once), so a post is never made twice. After an
+  // error of the server itself, a read is tried once more, signed anew.
+  for (let i = 0; ; i++) {
+    const headers: Record<string, string> = {};
+    if (req.json !== undefined) headers['Content-Type'] = 'application/json';
+    else if (req.bytes) headers['Content-Type'] = 'application/octet-stream';
+    if (!req.anonymous) Object.assign(headers, sogsHeaders(id, server.pubkey, { method: req.method, path: req.path, body }, Math.floor(net.now() / 1000)));
+    const r = await net.serverRequest(serverDest(server), { method: req.method, endpoint: req.path, headers, body }, { timeoutMs: req.timeoutMs ?? 20000, attempts: req.attempts ?? 3, retryServerErrors: false });
+    if (r.code >= 500 && req.method === 'GET' && i === 0) continue;
+    let json: unknown;
+    try {
+      json = r.body.length ? JSON.parse(fromUtf8(r.body)) : undefined;
+    } catch {
+      json = undefined;
+    }
+    return { code: r.code, body: r.body, json, headers: r.headers };
   }
-  return { code: r.code, body: r.body, json, headers: r.headers };
 }
 
 /** A request whose answer must be a success (2xx): its JSON. */
@@ -73,6 +79,8 @@ export async function sogsBatch(net: Network, id: Identity, server: SogsServer, 
 }
 
 function errorText(r: SogsResponse): string {
-  const detail = typeof r.json === 'object' && r.json && 'error' in r.json ? String((r.json as { error: unknown }).error) : fromUtf8(r.body.subarray(0, 200));
+  let detail = typeof r.json === 'object' && r.json && 'error' in r.json ? String((r.json as { error: unknown }).error) : fromUtf8(r.body.subarray(0, 200)).trim();
+  // (an error page says nothing more than its code)
+  if (/^<(!doctype|html)/i.test(detail)) detail = '';
   return `community server answered ${r.code}${detail ? `: ${detail}` : ''}`;
 }

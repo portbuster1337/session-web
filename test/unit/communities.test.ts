@@ -9,8 +9,9 @@ import { SessionProtos } from '../../src/core/proto';
 import { decodeCommunityMessage, encodeCommunityMessage } from '../../src/core/sogs';
 import { userGroupsCommunities, volatileGetAllCommunities } from '../../src/core/userConfigs';
 import { CommunityError } from '../../src/client/communities';
-import type { SessionClient } from '../../src/client/client';
-import { FakeSwarm, device, sync } from './fakeSwarm';
+import { SessionClient } from '../../src/client/client';
+import { MemoryBackend, Vault } from '../../src/core/vault';
+import { FakeSwarm, attach, device, offline, sync } from './fakeSwarm';
 import { FakeSogs } from './fakeSogs';
 
 type Poster = { id: Identity; name: string };
@@ -397,4 +398,232 @@ test('mentions show names: "@You" for our blinded ID, the names members gave, sh
   assert.equal(client.withMentionNames(`@${blindedOf(alice, sogs)}`), '@Alice');
   // (not an ID: a longer run of hex digits)
   assert.equal(client.withMentionNames(`@${'1'.repeat(70)}`), `@${'1'.repeat(70)}`);
+});
+
+// ------------------------------------------------------------- message requests from communities
+
+async function two(opts: { bobTakesRequests: boolean }) {
+  const swarm = new FakeSwarm();
+  const sogs = new FakeSogs('chat.example.org');
+  sogs.addRoom({ token: 'lobby', name: 'Lobby' });
+  const people = [];
+  for (const name of ['Alice', 'Bob']) {
+    const { client } = await device(swarm, randomBytes(32), { name, restoring: false });
+    await sync(client);
+    sogs.attach(client);
+    client.communities.autoPoll = false;
+    client.communities.start();
+    running.push(client);
+    people.push(client);
+  }
+  const [alice, bob] = people;
+  bob.setCommunityMessageRequests(opts.bobTakesRequests);
+  const room = await alice.communities.join(sogs.url('lobby'));
+  await bob.communities.join(sogs.url('lobby'));
+  // bob says something, so alice knows him (and whether he takes requests)
+  await bob.sendMessage(room, { body: 'hi all, Bob here' });
+  await settle();
+  await poll(alice, sogs);
+  const bobBlinded = bob.meIn(room);
+  return { swarm, sogs, alice, bob, room, bobBlinded };
+}
+
+test('community message requests: alice writes to bob by his blinded ID; bob gets a request from her Account ID; his answer joins the chats', async () => {
+  const { swarm, sogs, alice, bob, room, bobBlinded } = await two({ bobTakesRequests: true });
+  assert.equal(alice.communities.takesRequests(bobBlinded), true);
+  const chat = alice.startBlindedConversation(room, bobBlinded);
+  assert.equal(chat, bobBlinded);
+  assert.equal(alice.displayName(chat), 'Bob');
+  assert.equal(alice.isOutgoingRequest(chat), true);
+  await assert.rejects(alice.sendMessage(chat, { body: 'x', files: [{ data: randomBytes(5), contentType: 'image/png' }] }), /attachments/);
+  const sent = await alice.sendMessage(chat, { body: 'Hi Bob, from the lobby' });
+  await settle();
+  assert.equal(sent.status, 'sent', sent.error);
+  assert.ok(sogs.dms.some(d => d.recipient === bobBlinded), 'through the inbox');
+  assert.ok(alice.conversationList().some(c => c.id === chat));
+
+  // bob: a message request from alice's Account ID (revealed by the message)
+  await poll(bob, sogs);
+  await settle();
+  const req = bob.requestList().find(c => c.id === alice.sessionId);
+  assert.ok(req, 'a message request');
+  assert.deepEqual(bob.getMessages(alice.sessionId).map(m => m.body), ['Hi Bob, from the lobby']);
+  assert.equal(bob.displayName(alice.sessionId), 'Alice');
+  assert.equal(bob.communities.resolveBlinded(alice.meIn(room)), alice.sessionId);
+
+  // bob answers (accepting the request, through the swarm): alice now has one chat with bob's Account ID
+  await bob.sendMessage(alice.sessionId, { body: 'Hello Alice!' });
+  await settle();
+  await sync(alice);
+  await settle();
+  assert.equal(alice.convos.get(chat), undefined, 'the blinded chat is gone');
+  const merged = alice.getMessages(bob.sessionId).filter(m => m.kind === 'visible').map(m => [m.body, m.outgoing]);
+  assert.deepEqual(merged, [
+    ['Hi Bob, from the lobby', true],
+    ['Hello Alice!', false],
+  ]);
+  assert.ok(alice.getMessages(bob.sessionId).some(m => m.kind === 'request-accepted'));
+  assert.equal(alice.isFriend(bob.sessionId), true);
+  assert.equal(alice.communities.resolveBlinded(bobBlinded), bob.sessionId);
+  void swarm;
+});
+
+test("community message requests: none from people who turned them off; none taken when we turned them off", async () => {
+  const { sogs, alice, bob, room, bobBlinded } = await two({ bobTakesRequests: false });
+  assert.equal(alice.communities.takesRequests(bobBlinded), false);
+  const chat = alice.startBlindedConversation(room, bobBlinded);
+  assert.equal(alice.canWrite(chat), false);
+  await assert.rejects(alice.sendMessage(chat, { body: 'hello?' }), /message requests from Community conversations turned off/);
+  // they turn them on: their next post says so
+  bob.setCommunityMessageRequests(true);
+  await bob.sendMessage(room, { body: 'now open to requests' });
+  await settle();
+  await poll(alice, sogs);
+  assert.equal(alice.communities.takesRequests(bobBlinded), true);
+  // and bob, off again, does not look at his inbox
+  bob.setCommunityMessageRequests(false);
+  await alice.sendMessage(chat, { body: 'hello!' });
+  await settle();
+  const before = sogs.requests.length;
+  await poll(bob, sogs);
+  assert.ok(!sogs.requests.slice(before).some(r => r.path.includes('/inbox')));
+  assert.equal(bob.requestList().length, 0);
+  bob.setCommunityMessageRequests(true);
+  await poll(bob, sogs);
+  await settle();
+  assert.equal(bob.requestList().length, 1, 'fetched once turned on');
+});
+
+test('community message requests: what we sent comes back from the outbox on another device; the setting is synced', async () => {
+  const swarm = new FakeSwarm();
+  const sogs = new FakeSogs('chat.example.org');
+  sogs.addRoom({ token: 'lobby' });
+  const seed = randomBytes(32);
+  const { client: a } = await device(swarm, seed, { name: 'Me', restoring: false });
+  await sync(a);
+  const { client: bob } = await device(swarm, randomBytes(32), { name: 'Bob', restoring: false });
+  await sync(bob);
+  for (const c of [a, bob]) {
+    sogs.attach(c);
+    c.communities.autoPoll = false;
+    c.communities.start();
+    running.push(c);
+  }
+  bob.setCommunityMessageRequests(true);
+  const room = await a.communities.join(sogs.url('lobby'));
+  await bob.communities.join(sogs.url('lobby'));
+  await bob.sendMessage(room, { body: 'Bob here' });
+  await settle();
+  await poll(a, sogs);
+  const chat = a.startBlindedConversation(room, bob.meIn(room));
+  await a.sendMessage(chat, { body: 'sent from the first device' });
+  a.setCommunityMessageRequests(true);
+  await settle();
+  await a.pushConfigs();
+
+  const { client: b } = await device(swarm, seed, { name: 'Me', restoring: true });
+  sogs.attach(b);
+  b.communities.autoPoll = false;
+  b.communities.start();
+  running.push(b);
+  await sync(b);
+  await settle();
+  assert.equal(b.settings.communityMessageRequests, true, 'synced in UserProfile');
+  assert.ok(b.communities.get(room), 'the community came with UserGroups');
+  await poll(b, sogs);
+  await settle();
+  assert.deepEqual(b.getMessages(chat).map(m => [m.body, m.outgoing]), [['sent from the first device', true]]);
+  assert.equal(b.convos.get(chat)?.approved, true);
+});
+
+test('admins: promoting and demoting admins, the room details and picture; moderators: bans, clearing a reaction', async () => {
+  const { client, sogs } = await setup();
+  const alice = poster('Alice');
+  const room = sogs.addRoom({ token: 'lobby', name: 'Lobby' });
+  const m = post(sogs, 'lobby', alice, 'hello', { at: Date.now() - 1000 });
+  sogs.react('lobby', m.id, blindedOf(alice, sogs), '🎉');
+  const id = await client.communities.join(sogs.url('lobby'));
+  const me = client.meIn(id);
+  await assert.rejects(client.communities.setAdmins(id, [blindedOf(alice, sogs)], true), /Admin promotion failed/);
+  room.admins.push(me);
+  room.infoUpdates++;
+  await poll(client, sogs);
+  assert.equal(client.communities.isAdmin(id), true);
+
+  await client.communities.setAdmins(id, [blindedOf(alice, sogs)], true);
+  await poll(client, sogs);
+  assert.equal(client.communities.role(id, blindedOf(alice, sogs)), 'admin');
+  await client.communities.setAdmins(id, [blindedOf(alice, sogs)], false);
+  await poll(client, sogs);
+  assert.equal(client.communities.role(id, blindedOf(alice, sogs)), null);
+  await assert.rejects(client.communities.setAdmins(id, ['nope'], true), /invalid/);
+
+  await client.communities.updateRoom(id, { name: 'The New Lobby', description: 'Be nice' });
+  await assert.rejects(client.communities.updateRoom(id, { name: 'x'.repeat(101) }), /shorter community name/);
+  await assert.rejects(client.communities.updateRoom(id, { name: ' ' }), /enter a community name/);
+  const pic = randomBytes(400);
+  await client.communities.setRoomImage(id, pic);
+  await poll(client, sogs);
+  await settle();
+  assert.equal(client.displayName(id), 'The New Lobby');
+  assert.equal(client.communities.get(id)!.description, 'Be nice');
+  assert.deepEqual(await client.getAvatarBytes(id), pic);
+
+  const msg = client.getMessages(id)[0];
+  await client.communities.clearReactions(msg, '🎉');
+  assert.equal(msg.reactions, undefined);
+  assert.equal(sogs.msgs.get('lobby')![0].reactions.size, 0);
+
+  await client.communities.ban(id, blindedOf(alice, sogs), true);
+  assert.ok(sogs.banned.has(blindedOf(alice, sogs)));
+  await poll(client, sogs);
+  assert.deepEqual(client.getMessages(id), [], 'banned and deleted');
+  await client.communities.unban(id, blindedOf(alice, sogs));
+  assert.ok(!sogs.banned.has(blindedOf(alice, sogs)));
+});
+
+test('notifications: All Messages, Mentions Only (mentions of us, answers to us), Mute (not counted as unread)', async () => {
+  const swarm = new FakeSwarm();
+  const vault = await Vault.create(new MemoryBackend(), 'pw', { ops: 1, mem: 8 * 1024 * 1024 });
+  const notes: Array<{ title: string; body: string }> = [];
+  const client = attach(await SessionClient.createAccount(vault, offline, randomBytes(32), { displayName: 'Me', restoring: false }, { notify: n => notes.push(n), isVisible: () => false }), swarm);
+  await sync(client);
+  client.updateSettings({ notifications: true, notificationContent: 'message' });
+  const sogs = new FakeSogs('chat.example.org');
+  sogs.attach(client);
+  client.communities.autoPoll = false;
+  client.communities.start();
+  running.push(client);
+  const alice = poster('Alice');
+  sogs.addRoom({ token: 'lobby', name: 'Lobby' });
+  const id = await client.communities.join(sogs.url('lobby'));
+  const me = client.meIn(id);
+  let t = Date.now() + 1000;
+  const say = async (body: string, quote?: { id: number; author: string }) => {
+    post(sogs, 'lobby', alice, body, { at: (t += 1000), quote });
+    await poll(client, sogs);
+  };
+  assert.equal(client.notifySetting(id), 'all');
+  assert.equal(client.canSetNotify(id), true);
+  assert.equal(client.canSetNotify(client.sessionId), false, 'not Note to Self');
+  await say('plain one');
+  assert.deepEqual(notes.map(n => n.body), ['Alice: plain one']);
+
+  client.setNotify(id, 'mentions_only');
+  await say('plain two');
+  await say(`hey @${me}`);
+  const mine = await client.sendMessage(id, { body: 'my question' });
+  await settle();
+  await say('the answer', { id: mine.sentAt, author: me });
+  assert.deepEqual(notes.map(n => n.body), ['Alice: plain one', 'Alice: hey @You', 'Alice: the answer']);
+
+  client.setNotify(id, 'disabled');
+  const before = client.totalUnread();
+  await say(`@${me} muted`);
+  assert.equal(notes.length, 3);
+  assert.ok(client.convos.get(id)!.unread > 0);
+  assert.equal(client.totalUnread(), 0, 'muted chats are not counted');
+  assert.ok(before >= 0);
+  client.setNotify(id, 'all');
+  assert.ok(client.totalUnread() > 0);
 });

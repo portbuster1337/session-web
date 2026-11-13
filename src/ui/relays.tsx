@@ -43,18 +43,29 @@ export function relaySummary(c: RelayChoice): string {
   return names.length > 1 ? `${names[0]}, then ${names.slice(1).join(', then ')}` : names[0];
 }
 
-/** How long a relay takes to fetch the service node list from a seed node (TLS pinned), or an error. */
-export async function testRelay(url: string): Promise<number> {
-  const t = new WispTransport([url]);
-  const t0 = performance.now();
-  try {
-    const body = utf8(JSON.stringify({ jsonrpc: '2.0', method: 'get_n_service_nodes', params: { limit: 1, fields: { public_ip: true } } }));
-    const r = await t.seed(['seed1.getsession.org', 'seed2.getsession.org', 'seed3.getsession.org'][Math.floor(Math.random() * 3)], body, 15000);
-    if (r.status !== 200) throw new Error(`seed node answered ${r.status}`);
-    return Math.round(performance.now() - t0);
-  } finally {
-    t.close();
+/**
+ * How long a relay takes to fetch the service node list from a seed node (TLS pinned), or an error.
+ * A relay is tried up to 3 times (a second apart) before it counts as failing: one refused
+ * connection says little about whether it works.
+ */
+export async function testRelay(url: string, attempts = 3): Promise<{ ms: number; tries: number }> {
+  let last: unknown;
+  for (let i = 0; i < attempts; i++) {
+    if (i) await new Promise(r => setTimeout(r, 1000));
+    const t = new WispTransport([url]);
+    const t0 = performance.now();
+    try {
+      const body = utf8(JSON.stringify({ jsonrpc: '2.0', method: 'get_n_service_nodes', params: { limit: 1, fields: { public_ip: true } } }));
+      const r = await t.seed(['seed1.getsession.org', 'seed2.getsession.org', 'seed3.getsession.org'][Math.floor(Math.random() * 3)], body, 15000);
+      if (r.status !== 200) throw new Error(`seed node answered ${r.status}`);
+      return { ms: Math.round(performance.now() - t0), tries: i + 1 };
+    } catch (e) {
+      last = e;
+    } finally {
+      t.close();
+    }
   }
+  throw last instanceof Error ? last : new Error('relay test failed');
 }
 
 function parseList(text: string): { urls: Array<string>; bad: Array<string> } {
@@ -95,8 +106,8 @@ export function RelaySettings(props: { value: RelayChoice; onChange: (c: RelayCh
     await Promise.all(
       list.map(async u => {
         try {
-          const ms = await testRelay(u);
-          setResults(r => ({ ...r, [u]: `works (${ms} ms)` }));
+          const { ms, tries } = await testRelay(u);
+          setResults(r => ({ ...r, [u]: `works (${ms} ms${tries > 1 ? `, at try ${tries} of 3` : ''})` }));
         } catch (e) {
           setResults(r => ({ ...r, [u]: `failed: ${(e as Error).message}` }));
         }

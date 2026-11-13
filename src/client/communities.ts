@@ -9,7 +9,7 @@
 // request is signed with it. Joined communities are kept in the UserGroups config, so they appear
 // on our other devices (and theirs here); how far they were read is kept in ConvoInfoVolatile.
 import { fromBase64, fromHex, randomBytes, toHex } from '../core/bytes';
-import { blind15Id } from '../core/blinding';
+import { blind15Id, blind15IdsOf } from '../core/blinding';
 import type { CommunityEntry } from '../core/userConfigs';
 import { SessionProtos, num } from '../core/proto';
 import {
@@ -17,8 +17,11 @@ import {
   canonicalRoom,
   communityId,
   communityUrl,
+  decodeCommunityInbox,
   decodeCommunityMessage,
+  encodeCommunityInbox,
   encodeCommunityMessage,
+  isBlindedId,
   parseCommunityUrl,
   sameServer,
   signedPost,
@@ -26,6 +29,8 @@ import {
   type CommunityAddress,
 } from '../core/sogs';
 import { sogsBatch, sogsJson, sogsRequest, type SogsServer, type SubRequest, type SubResponse } from '../core/net/sogsApi';
+import { blind15Sign } from '../core/blinding';
+import { toBase64, utf8 } from '../core/bytes';
 import * as M from './messages';
 import type { SessionClient } from './client';
 import type { Attachment, Avatar, Message } from './types';
@@ -64,9 +69,20 @@ export type CommunityProfile = {
   at: number;
   /** the server public key their blinded ID belongs to */
   server: string;
+  /** their newest post says they take no message requests (session-desktop blocksSogsMsgReqsTimestamp) */
+  blocksRequests?: boolean;
+  /** (the time of that post) */
+  blocksAt?: number;
 };
 
-export type CommunitiesState = { rooms: Array<RoomState>; caps: Record<string, Array<string>> };
+export type CommunitiesState = {
+  rooms: Array<RoomState>;
+  caps: Record<string, Array<string>>;
+  /** per server: the newest message of our inbox and outbox fetched (session-desktop lastInboxIdFetched) */
+  boxes?: Record<string, { inbox: number; outbox: number }>;
+  /** blinded IDs whose Account ID we learnt (session-desktop knownBlindedkeys): blinded ID, Account ID, server key */
+  known?: Array<[string, string, string]>;
+};
 /** (kept in a record of their own: they change less often than the rooms) */
 export type CommunityProfiles = Array<[string, CommunityProfile]>;
 
@@ -105,6 +121,8 @@ const POLL_BACKGROUND_MS = 30_000;
 const CLOCK_WINDOW_MS = 6 * 3600_000;
 /** what one /messages request brings at most (SOGS default) */
 const PAGE = 100;
+/** session-desktop MAX_SUBREQUESTS_COUNT: people promoted at once */
+const MAX_SUBREQUESTS = 20;
 
 type SogsMessage = {
   id: number;
@@ -117,6 +135,9 @@ type SogsMessage = {
   deleted?: boolean;
   reactions?: Record<string, { index?: number; count?: number; reactors?: Array<string>; you?: boolean }>;
 };
+
+/** a message of our inbox or outbox (session-pysogs routes/dm.py) */
+type BoxMessage = { id: number; posted_at?: number; sender?: string; recipient?: string; message?: string };
 
 type RoomDetails = {
   token?: string;
@@ -149,6 +170,8 @@ function uuid() {
 export class CommunityManager {
   private rooms = new Map<string, RoomState>();
   private caps = new Map<string, Array<string>>();
+  private boxes = new Map<string, { inbox: number; outbox: number }>();
+  private known = new Map<string, { sessionId: string; server: string }>();
   private profiles = new Map<string, CommunityProfile>();
   /** our blinded ID per server public key */
   private ourIds = new Map<string, string>();
@@ -173,11 +196,18 @@ export class CommunityManager {
   load(s: CommunitiesState | undefined, profiles: CommunityProfiles | undefined) {
     for (const r of s?.rooms ?? []) this.rooms.set(r.id, { ...r });
     for (const [base, c] of Object.entries(s?.caps ?? {})) this.caps.set(base, c);
+    for (const [base, b] of Object.entries(s?.boxes ?? {})) this.boxes.set(base, { ...b });
+    for (const [blinded, sessionId, server] of s?.known ?? []) this.known.set(blinded, { sessionId, server });
     for (const [id, p] of profiles ?? []) this.profiles.set(id, p);
   }
 
   export(): CommunitiesState {
-    return { rooms: [...this.rooms.values()], caps: Object.fromEntries(this.caps) };
+    return {
+      rooms: [...this.rooms.values()],
+      caps: Object.fromEntries(this.caps),
+      boxes: Object.fromEntries(this.boxes),
+      known: [...this.known].map(([b, k]) => [b, k.sessionId, k.server]),
+    };
   }
 
   exportProfiles(): CommunityProfiles {
@@ -508,6 +538,12 @@ export class CommunityManager {
         path: r.seqno > 0 ? `/room/${r.room}/messages/since/${r.seqno}?t=r&reactors=${REACTORS}` : `/room/${r.room}/messages/recent?reactors=${REACTORS}`,
       });
     }
+    // our inbox (when we take message requests from community members) and outbox, on servers with
+    // blinded IDs (session-desktop makeSubrequestInfo)
+    const box = this.boxes.get(base) ?? { inbox: 0, outbox: 0 };
+    const blind = (this.caps.get(base) ?? []).includes('blind');
+    const inboxAt = blind && this.client.settings.communityMessageRequests ? reqs.push({ method: 'GET', path: box.inbox ? `/inbox/since/${box.inbox}` : '/inbox' }) - 1 : -1;
+    const outboxAt = blind ? reqs.push({ method: 'GET', path: box.outbox ? `/outbox/since/${box.outbox}` : '/outbox' }) - 1 : -1;
     const res = await sogsBatch(this.client.net, this.client.id, this.server(rooms[0]), reqs);
     const caps = (res[0]?.body as { capabilities?: Array<string> } | undefined)?.capabilities;
     if (res[0]?.code === 200 && Array.isArray(caps) && JSON.stringify(caps) !== JSON.stringify(this.caps.get(base))) {
@@ -533,6 +569,17 @@ export class CommunityManager {
       } else if (msgs && msgs.code !== 200) this.client.log('info', `community ${r.id}: messages ${msgs.code}`);
       this.maybeFetchImage(r);
     });
+    for (const [at, out] of [
+      [inboxAt, false],
+      [outboxAt, true],
+    ] as const) {
+      const sub = at >= 0 ? res[at] : undefined;
+      if (sub?.code === 200 && Array.isArray(sub.body) && sub.body.length) {
+        const list = sub.body as Array<BoxMessage>;
+        changed = (await this.handleBox(rooms[0], list, out)) || changed;
+        if (list.length >= PAGE) more = true;
+      }
+    }
     if (changed) this.client.emit();
     return more;
   }
@@ -717,12 +764,20 @@ export class CommunityManager {
 
   /** session-desktop updateProfileOfContact for the sender's blinded conversation: the newest profile wins */
   private rememberProfile(r: RoomState, sender: string, dm: SessionProtos.IDataMessage, posted: number) {
+    // (whether they take message requests: what their newest post says)
+    const cur0 = this.profiles.get(sender);
+    if (!cur0?.blocksAt || posted >= cur0.blocksAt) {
+      const blocks = !!dm.blocksCommunityMessageRequests;
+      if (!cur0) this.profiles.set(sender, { at: 0, server: r.pubkey, blocksRequests: blocks, blocksAt: posted });
+      else if (cur0.blocksRequests !== blocks || cur0.blocksAt !== posted) Object.assign(cur0, { blocksRequests: blocks, blocksAt: posted });
+      this.profilesChanged();
+    }
     const p = dm.profile;
     if (!p) return;
     const at = num(p.lastUpdateSeconds ?? 0) * 1000 || posted;
     const cur = this.profiles.get(sender);
     if (cur && cur.at >= at) return;
-    const next: CommunityProfile = { name: cur?.name, avatar: cur?.avatar, at, server: r.pubkey };
+    const next: CommunityProfile = { name: cur?.name, avatar: cur?.avatar, at, server: r.pubkey, blocksRequests: cur?.blocksRequests, blocksAt: cur?.blocksAt };
     const name = p.displayName?.trim();
     if (name) next.name = name.slice(0, 100);
     const url = p.profilePicture || '';
@@ -797,6 +852,102 @@ export class CommunityManager {
     m.reactionCounts = counts;
   }
 
+  // ------------------------------------------------- messages with people met in communities
+
+  /** the Account ID behind a blinded ID, if we learnt it (they wrote to us, or we merged their conversation) */
+  resolveBlinded(blindedId: string): string | undefined {
+    return this.known.get(blindedId)?.sessionId;
+  }
+
+  /** @internal a blinded ID turned out to be this Account ID */
+  learnBlinded(blindedId: string, sessionId: string, serverPubkey: string) {
+    const cur = this.known.get(blindedId);
+    if (cur?.sessionId === sessionId && cur.server === serverPubkey) return;
+    this.known.set(blindedId, { sessionId, server: serverPubkey });
+    this.dirty();
+  }
+
+  /** the blinded conversations (15…) of this Account ID (session-desktop findCachedBlindedMatchOrLookupOnAllServers) */
+  blindedConversationsOf(sessionId: string): Array<string> {
+    const out: Array<string> = [];
+    for (const c of this.client.convos.values()) {
+      if (!isBlindedId(c.id) || !c.blindedServer) continue;
+      const known = this.known.get(c.id);
+      if (known ? known.sessionId === sessionId : blind15IdsOf(sessionId, fromHex(c.blindedServer.pubkey)).includes(c.id)) out.push(c.id);
+    }
+    return out;
+  }
+
+  /** whether someone of a community takes message requests (session-desktop useHasDisabledBlindedMsgRequests) */
+  takesRequests(blindedId: string): boolean {
+    return !this.profiles.get(blindedId)?.blocksRequests;
+  }
+
+  /**
+   * Inbox: message requests from community members, with their Account ID (they reveal it), handed
+   * to the 1:1 messages; outbox: what we sent to blinded IDs, from here or our other devices
+   * (session-desktop handleInboxOutboxMessages).
+   */
+  private async handleBox(r: RoomState, list: Array<BoxMessage>, outbox: boolean): Promise<boolean> {
+    const base = r.base;
+    const box = this.boxes.get(base) ?? { inbox: 0, outbox: 0 };
+    const me = this.ourId(r);
+    let changed = false;
+    for (const m of [...list].sort((a, b) => a.id - b.id)) {
+      if (typeof m.id !== 'number') continue;
+      if (outbox) box.outbox = Math.max(box.outbox, m.id);
+      else box.inbox = Math.max(box.inbox, m.id);
+      const sender = m.sender ?? '';
+      const recipient = m.recipient ?? '';
+      if (!m.message || !isBlindedId(sender) || !isBlindedId(recipient) || typeof m.posted_at !== 'number') continue;
+      if ((outbox ? sender : recipient) !== me) continue;
+      let decoded;
+      try {
+        decoded = decodeCommunityInbox(this.client.id, r.pubkey, sender, recipient, fromBase64(m.message));
+      } catch (e) {
+        this.client.log('info', `community inbox message ${m.id}: ${(e as Error).message}`);
+        continue;
+      }
+      const posted = Math.floor(m.posted_at * 1000);
+      const sig = num(decoded.content.sigTimestamp ?? 0);
+      if (sig && Math.abs(posted - sig) > CLOCK_WINDOW_MS) continue;
+      try {
+        if (outbox) changed = this.client.receiveOutboxMessage(recipient, { base, pubkey: r.pubkey, origin: r.id }, posted, decoded.content) || changed;
+        else {
+          this.learnBlinded(sender, decoded.senderSessionId, r.pubkey);
+          changed = (await this.client.receiveInboxMessage(decoded.senderSessionId, posted, decoded.content, decoded.contentBytes)) || changed;
+        }
+      } catch (e) {
+        this.client.log('warn', `community ${outbox ? 'outbox' : 'inbox'} message ${m.id}: ${(e as Error).message}`);
+      }
+    }
+    this.boxes.set(base, box);
+    this.dirty();
+    return changed;
+  }
+
+  /** POST /inbox/{blinded ID}: a message to someone met in a community (session-desktop sendBlindedMessageRequest) */
+  async sendToBlinded(server: { base: string; pubkey: string }, recipient: string, content: Uint8Array, sentAt: number): Promise<{ id: number; posted: number }> {
+    const data = encodeCommunityInbox(this.client.id, server.pubkey, recipient, content);
+    const r = await sogsRequest(this.client.net, this.client.id, server, {
+      method: 'POST',
+      path: `/inbox/${recipient}`,
+      // (session-desktop toBlindedMessageRequestJson)
+      json: { message: toBase64(data), timestamp: sentAt, signature: toBase64(blind15Sign(this.client.id.edSk, fromHex(server.pubkey), data)) },
+    });
+    // (session-pysogs send_inbox: 404 when that server does not know them, or takes no such messages)
+    if (r.code === 404) throw new Error('The community server could not deliver it: it does not know this person, or does not deliver messages to blinded IDs.');
+    const res = r.json as { id?: number; posted_at?: number } | undefined;
+    if (r.code < 200 || r.code > 299 || typeof res?.id !== 'number' || typeof res.posted_at !== 'number') throw new Error(`The community server did not take the message (it answered ${r.code}).`);
+    return { id: res.id, posted: Math.floor(res.posted_at * 1000) };
+  }
+
+  /** the server of a joined room that a blinded ID belongs to */
+  serverOfRoom(roomId: string): { base: string; pubkey: string } | undefined {
+    const r = this.rooms.get(roomId);
+    return r ? { base: r.base, pubkey: r.pubkey } : undefined;
+  }
+
   // ------------------------------------------------------------------------------ sending
 
   /** Posts a message, its files uploaded to the room first (session-desktop sendToOpenGroupV2, uploadV3). */
@@ -849,8 +1000,8 @@ export class CommunityManager {
       quote: msg.quote,
       profile: this.client.outgoingProfile(),
       expiration: { mode: 'off', seconds: 0 },
-      // (message requests from community members are not supported here)
-      blocksCommunityMessageRequests: true,
+      // (session-desktop OpenGroupVisibleMessage: "Community Message Requests" off)
+      blocksCommunityMessageRequests: !this.client.settings.communityMessageRequests,
     });
     const posted = await sogsJson<{ id?: number; seqno?: number; posted?: number }>(this.client.net, this.client.id, this.server(r), {
       method: 'POST',
@@ -945,6 +1096,87 @@ export class CommunityManager {
     if (!/^(05|15|25)[0-9a-f]{64}$/.test(who)) throw new Error('This Account ID is invalid. Please check and try again.');
     const res = await sogsBatch(this.client.net, this.client.id, this.server(r), [{ method: 'POST', path: `/user/${who}/unban`, json: { rooms: [r.room] } }], 'batch', 15_000);
     if (!(res[0]?.code >= 200 && res[0].code <= 299)) throw new Error(`Failed to unban user (the server answered ${res[0]?.code ?? 'nothing'})`);
+  }
+
+  /** only admins can promote, demote and edit the room (session-desktop useWeAreAdmin); moderators cannot */
+  isAdmin(roomId: string): boolean {
+    const r = this.rooms.get(roomId);
+    return !!r && this.role(roomId, this.ourId(r)) === 'admin';
+  }
+
+  /**
+   * Admins: make people admins of the room, or no longer (session-desktop sogsV3AddAdmin /
+   * sogsV3RemoveAdmins: admin and moderator, visible, this room only), up to 20 at a time.
+   */
+  async setAdmins(roomId: string, ids: Array<string>, admin: boolean) {
+    const r = this.rooms.get(roomId);
+    if (!r) throw new Error('You are not a member of this community');
+    const list = [...new Set(ids.map(x => x.trim().toLowerCase()).filter(Boolean))];
+    if (!list.length || list.some(x => !/^(05|15|25)[0-9a-f]{64}$/.test(x))) throw new Error('This Account ID is invalid. Please check and try again.');
+    if (list.length > MAX_SUBREQUESTS) throw new Error(`Up to ${MAX_SUBREQUESTS} Account IDs can be specified at a time.`);
+    const res = await sogsBatch(
+      this.client.net,
+      this.client.id,
+      this.server(r),
+      list.map(id => ({ method: 'POST' as const, path: `/user/${id}/moderator`, json: { rooms: [r.room], global: false, visible: true, admin, moderator: admin } })),
+      'batch',
+      15_000
+    );
+    const failed = list.filter((_, i) => !(res[i]?.code >= 200 && res[i].code <= 299));
+    // (the room's new admins come with the next poll)
+    this.pollNow();
+    if (failed.length) throw new Error(admin ? 'Admin promotion failed' : `Failed to remove ${failed.map(x => this.client.authorName(x)).join(', ')} as Admin.`);
+  }
+
+  /** Admins: the room's name and description (session-desktop changeRoomDetailsSogsV3), as libsession limits groups' */
+  async updateRoom(roomId: string, change: { name?: string; description?: string }) {
+    const r = this.rooms.get(roomId);
+    if (!r) throw new Error('You are not a member of this community');
+    const json: Record<string, string> = {};
+    if (change.name !== undefined) {
+      const name = change.name.trim();
+      if (!name) throw new Error('Please enter a community name');
+      if (utf8(name).length > 100) throw new Error('Please enter a shorter community name');
+      json.name = name;
+    }
+    if (change.description !== undefined) {
+      const description = change.description.trim();
+      if (utf8(description).length > 600) throw new Error('Please enter a shorter community description');
+      json.description = description;
+    }
+    if (!Object.keys(json).length) return;
+    await this.putRoom(r, json);
+  }
+
+  /** Admins: the room's picture: uploaded to the room, then set (session-desktop uploadImageForRoomSogsV3) */
+  async setRoomImage(roomId: string, data: Uint8Array) {
+    const r = this.rooms.get(roomId);
+    if (!r) throw new Error('You are not a member of this community');
+    const up = await sogsJson<{ id?: number }>(this.client.net, this.client.id, this.server(r), { method: 'POST', path: `/room/${r.room}/file`, bytes: data, timeoutMs: 60_000, attempts: 2 });
+    if (typeof up?.id !== 'number') throw new Error('the community server did not store the picture');
+    await this.putRoom(r, { image: up.id });
+  }
+
+  private async putRoom(r: RoomState, json: Record<string, unknown>) {
+    const res = await sogsBatch(this.client.net, this.client.id, this.server(r), [{ method: 'PUT', path: `/room/${r.room}`, json }], 'batch', 30_000);
+    if (!(res[0]?.code >= 200 && res[0].code <= 299)) throw new Error(`The community was not updated (the server answered ${res[0]?.code ?? 'nothing'})`);
+    this.pollNow();
+  }
+
+  /** Moderators: removes every reaction of one emoji from a message (session-desktop deleteReaction, "Clear All") */
+  async clearReactions(msg: Message, emoji: string) {
+    const r = this.rooms.get(msg.convoId);
+    if (!r || msg.serverId === undefined) throw new Error('This message is not on the community server');
+    const res = await sogsBatch(this.client.net, this.client.id, this.server(r), [{ method: 'DELETE', path: `/room/${r.room}/reactions/${msg.serverId}/${emoji}` }], 'batch', 15_000);
+    if (!(res[0]?.code >= 200 && res[0].code <= 299)) throw new Error(`The reactions were not cleared (the server answered ${res[0]?.code ?? 'nothing'})`);
+    const who = { ...(msg.reactions ?? {}) };
+    const counts = { ...(msg.reactionCounts ?? {}) };
+    delete who[emoji];
+    delete counts[emoji];
+    msg.reactions = Object.keys(who).length ? who : undefined;
+    msg.reactionCounts = Object.keys(counts).length ? counts : undefined;
+    this.client.touchMessages(msg.convoId);
+    this.client.emit();
   }
 
   // -------------------------------------------------------------------------------- files

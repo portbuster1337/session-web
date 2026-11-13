@@ -4,7 +4,7 @@ import { shortenId, type SessionClient } from '../client/client';
 import type { Attachment, Message } from '../client/types';
 import { formatTimer } from '../client/types';
 import { canDisplayImage, isAudio, isImage, isVideo } from '../client/media';
-import { Avatar, Confirm, ContextMenu, Modal, Popover, Spinner, anchorOf, toast, type Anchor, type MenuItem } from './components';
+import { Avatar, Confirm, ContextMenu, Modal, Popover, Spinner, anchorOf, confirmDialog, showDialog, toast, type Anchor, type MenuItem } from './components';
 import { isSessionId } from '../core/keys';
 import { isCommunityId } from '../core/sogs';
 import { showAutoDownloadDialog, showBanDialog, showJoinCommunityInvite } from './actions';
@@ -41,7 +41,10 @@ import {
   Trash2,
   TriangleAlert,
   UserMinus,
+  UserRoundCheck,
   UserRoundX,
+  ShieldMinus,
+  ShieldPlus,
   Users,
   X,
 } from './icons';
@@ -50,6 +53,7 @@ import { copyText, downloadBlob, extensionFor, formatBytes, formatClock, formatD
 import { MessageText } from './markdown';
 import { EmojiPicker, ReactionBar } from './emoji/picker';
 import { ViewableAvatar } from './viewer';
+import { MemberProfileDialog } from './dialogs';
 import { mosaic } from './layout';
 
 /** a photo the browser can show, or a video: in a message's mosaic and the full-screen viewer (not voice messages) */
@@ -199,6 +203,22 @@ function ClickToTrustSender(props: { client: SessionClient; message: Message }) 
       <span>{tStripped('attachmentsClickToDownload', { file_type: fileType })}</span>
     </button>
   );
+}
+
+/** the profile of a community member (session-desktop useShowUserDetailsCbFromMessage) */
+function showMemberProfile(client: SessionClient, roomId: string, id: string) {
+  showDialog(close => (
+    <MemberProfileDialog
+      client={client}
+      roomId={roomId}
+      id={id}
+      onClose={close}
+      onOpen={convoId => {
+        close();
+        window.dispatchEvent(new CustomEvent<OpenConversation>('open-conversation', { detail: { accountId: client.sessionId, convoId } }));
+      }}
+    />
+  ));
 }
 
 /** session-desktop REACT_LIMIT: with more kinds of reactions, 4 are shown and the rest folded */
@@ -367,9 +387,24 @@ export function MessageItem(props: {
     if (!m.outgoing && isSessionId(m.author)) {
       items.push({ key: 'copy-id', label: 'Copy Account ID', icon: Copy, onSelect: () => void copyText(m.author).then(() => toast('Copied')) });
     }
-    // session-desktop MessageContextMenu: moderators of a community can ban the sender
+    // session-desktop CommunityAdminActionItems: moderators ban and unban the sender; admins also promote or demote
     if (community && !m.outgoing && client.communities.isModerator(m.convoId)) {
       items.push({ key: 'ban', label: tStripped('banUser'), icon: UserRoundX, danger: true, onSelect: () => showBanDialog(client, m.convoId, 'ban', m.author) });
+      items.push({ key: 'unban', label: tStripped('banUnbanUser'), icon: UserRoundCheck, danger: true, onSelect: () => showBanDialog(client, m.convoId, 'unban', m.author) });
+      if (client.communities.isAdmin(m.convoId)) {
+        const isAdmin = role === 'admin';
+        items.push({
+          key: isAdmin ? 'remove-admin' : 'promote-admin',
+          label: tStripped(isAdmin ? 'adminRemoveAsAdmin' : 'adminPromoteToAdmin'),
+          icon: isAdmin ? ShieldMinus : ShieldPlus,
+          danger: true,
+          onSelect: () =>
+            void client.communities
+              .setAdmins(m.convoId, [m.author], !isAdmin)
+              .then(() => toast(tStripped(isAdmin ? 'adminRemovedUser' : 'adminPromotedToAdmin', { name: client.authorName(m.author) })))
+              .catch(e => toast((e as Error).message, 'error')),
+        });
+      }
     }
     items.push(del);
     return items;
@@ -451,11 +486,29 @@ export function MessageItem(props: {
   };
   return (
     <div class={rowClass} data-testid="message" onContextMenu={onContextMenu}>
-      {(group || community) && !m.outgoing && <div class="msg-avatar">{!props.grouped && <ViewableAvatar client={client} id={m.author} size={30} name={client.authorName(m.author)} />}</div>}
+      {(group || community) && !m.outgoing && (
+        <div class="msg-avatar">
+          {!props.grouped &&
+            (community ? (
+              // session-desktop: a community member's profile (and "Message")
+              <button type="button" class="avatar-view" aria-label={`Profile of ${client.authorName(m.author)}`} data-testid="member-avatar" onClick={() => showMemberProfile(client, m.convoId, m.author)}>
+                <Avatar client={client} id={m.author} size={30} name={client.authorName(m.author)} />
+              </button>
+            ) : (
+              <ViewableAvatar client={client} id={m.author} size={30} name={client.authorName(m.author)} />
+            ))}
+        </div>
+      )}
       <div class="msg-col">
         {props.showAuthor && !props.grouped && (
           <div class="msg-author">
-            {client.authorName(m.author)}
+            {community ? (
+              <button type="button" class="link-btn author-name" onClick={() => showMemberProfile(client, m.convoId, m.author)} data-testid="member-name">
+                {client.authorName(m.author)}
+              </button>
+            ) : (
+              client.authorName(m.author)
+            )}
             {role && (
               <span class="role-badge" title={community ? (role === 'admin' ? 'Community admin' : 'Community moderator') : 'Group admin'}>
                 <Crown size={12} /> {role === 'admin' ? 'Admin' : 'Moderator'}
@@ -532,7 +585,26 @@ export function MessageItem(props: {
         {reactions.length > 0 && (
           <div class="reactions" data-testid="reactions">
             {shownReactions.map(({ emoji, who, count }) => (
-              <button key={emoji} class={`reaction ${who.includes(me) ? 'mine' : ''}`} title={reactors(who, count)} disabled={!canReact} onClick={() => react(emoji)}>
+              <button
+                key={emoji}
+                class={`reaction ${who.includes(me) ? 'mine' : ''}`}
+                title={reactors(who, count)}
+                disabled={!canReact}
+                onClick={() => react(emoji)}
+                onContextMenu={e => {
+                  // session-desktop ReactListModal: moderators can clear all of one emoji
+                  if (!community || !client.communities.isModerator(m.convoId)) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  confirmDialog({
+                    title: tStripped('clearAll'),
+                    text: tStripped('emojiReactsClearAll', { emoji }),
+                    confirm: tStripped('clearAll'),
+                    danger: true,
+                    onConfirm: () => void client.communities.clearReactions(m, emoji).catch(err => toast((err as Error).message, 'error')),
+                  });
+                }}
+              >
                 {emoji} {count > 1 ? count : ''}
               </button>
             ))}

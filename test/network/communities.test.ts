@@ -109,3 +109,43 @@ test("Session's communities: the list of rooms, joining one, its messages and im
   b.pollNow();
   await waitFor('left on the other device', () => !b.communities.get(id), 180000);
 });
+
+// Session's own server takes no messages to blinded IDs (POST /inbox answers 404), so this one, a
+// community server listed on sessioncommunities.online that does (the test accounts only write to
+// each other's inbox there; nothing is posted). COMMUNITY_DM_URL can name another.
+const DM_URL = process.env.COMMUNITY_DM_URL ?? 'http://89.125.255.90/humantius?public_key=a74f6a7872fe59997db4da5d6f5f1455d9ec384148d899bfb669ddbe95e03b6c';
+
+test('community message requests: one test account writes to another by its blinded ID; the answer joins the chats', async t => {
+  const alice = await newClient(randomBytes(32), 'Blinded Alice');
+  const bob = await newClient(randomBytes(32), 'Blinded Bob');
+  await waitFor('online', () => alice.netStatus === 'online' && bob.netStatus === 'online');
+  await waitFor('configs synced', () => [alice, bob].every(c => (c as unknown as { configs: { synced?: boolean } }).configs.synced));
+  bob.setCommunityMessageRequests(true);
+  let room: string;
+  try {
+    room = await alice.communities.join(DM_URL);
+  } catch (e) {
+    t.skip(`the community server is not reachable: ${(e as CommunityError).detail ?? (e as Error).message}`);
+    return;
+  }
+  await bob.communities.join(DM_URL);
+  const bobBlinded = bob.meIn(room);
+  // (the server delivers to blinded IDs it has seen: bob's joining made it see his)
+  const chat = alice.startBlindedConversation(room, bobBlinded);
+  const sent = await alice.sendMessage(chat, { body: 'Hello Bob, through the inbox' });
+  await waitFor('sent through the inbox', () => sent.status === 'sent' || sent.status === 'failed');
+  assert.equal(sent.status, 'sent', sent.error);
+  bob.pollNow();
+  const req = await waitFor('the request at bob', () => bob.requestList().find(c => c.id === alice.sessionId), 120000);
+  assert.ok(req);
+  assert.deepEqual(bob.getMessages(alice.sessionId).map(m => m.body), ['Hello Bob, through the inbox']);
+  await bob.sendMessage(alice.sessionId, { body: 'Hi Alice, from my Account ID' });
+  await waitFor('the answer at alice', () => alice.getMessages(bob.sessionId).some(m => m.body === 'Hi Alice, from my Account ID'), 120000);
+  assert.equal(alice.convos.get(chat), undefined, 'one chat');
+  assert.deepEqual(
+    alice.getMessages(bob.sessionId).filter(m => m.kind === 'visible').map(m => m.body),
+    ['Hello Bob, through the inbox', 'Hi Alice, from my Account ID']
+  );
+  await alice.leaveCommunity(room);
+  await bob.leaveCommunity(room);
+});

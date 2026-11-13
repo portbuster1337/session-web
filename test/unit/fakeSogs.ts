@@ -44,6 +44,11 @@ export class FakeSogs {
   requests: Array<{ method: string; path: string; who: string | null }> = [];
   /** users who may not read a room (banned) */
   banned = new Set<string>();
+  /** blinded IDs that made a signed request (session-pysogs only delivers to users it has seen) */
+  users = new Set<string>();
+  /** direct messages between blinded IDs (inboxes and outboxes) */
+  dms: Array<{ id: number; posted_at: number; sender: string; recipient: string; data: Uint8Array }> = [];
+  private nextDm = 1;
   private seqno = 0;
   private nextId = 1;
   private nextFile = 1;
@@ -128,6 +133,7 @@ export class FakeSogs {
     const body = req.body === undefined || req.body === null ? new Uint8Array(0) : typeof req.body === 'string' ? utf8(req.body) : req.body;
     const who = this.authenticate(req.method, req.endpoint, req.headers ?? {}, body);
     if (who === 'invalid') return this.reply(401, { error: 'invalid signature' });
+    if (who) this.users.add(who);
     this.requests.push({ method: req.method, path: req.endpoint, who });
     if (req.endpoint === '/batch' || req.endpoint === '/sequence') {
       const subs = JSON.parse(fromUtf8(body)) as Array<{ method: string; path: string; json?: unknown; b64?: string }>;
@@ -208,6 +214,48 @@ export class FakeSogs {
     let m: RegExpExecArray | null;
     if (method === 'GET' && path === '/capabilities') return { code: 200, json: { capabilities: this.capabilities } };
     if (method === 'GET' && path === '/rooms') return { code: 200, json: [...this.rooms.values()].map(r => this.roomJson(r, who)) };
+    // session-pysogs routes/dm.py
+    if ((m = /^\/(inbox|outbox)(?:\/since\/(\d+))?$/.exec(path)) && method === 'GET') {
+      if (!who) return { code: 401, json: {} };
+      const out = m[1] === 'outbox';
+      const since = m[2] !== undefined ? Number(m[2]) : null;
+      const list = this.dms.filter(x => (out ? x.sender === who : x.recipient === who) && (since === null || x.id > since)).slice(0, Number(q.get('limit') ?? 100));
+      if (!list.length && since !== null) return { code: 304 };
+      return { code: 200, json: list.map(x => ({ id: x.id, posted_at: x.posted_at, expires_at: x.posted_at + 15 * 86400, sender: x.sender, recipient: x.recipient, message: toBase64(x.data) })) };
+    }
+    if ((m = /^\/inbox\/(15[0-9a-f]{64})$/.exec(path)) && method === 'POST') {
+      if (!who) return { code: 401, json: {} };
+      if (!this.users.has(m[1])) return { code: 404, json: {} };
+      const j = JSON.parse(fromUtf8(body)) as { message?: string };
+      if (!j.message) return { code: 400, json: {} };
+      const dm = { id: this.nextDm++, posted_at: Date.now() / 1000, sender: who, recipient: m[1], data: fromBase64(j.message) };
+      this.dms.push(dm);
+      return { code: 201, json: { id: dm.id, posted_at: dm.posted_at, expires_at: dm.posted_at + 15 * 86400, sender: dm.sender, recipient: dm.recipient } };
+    }
+    // session-pysogs routes/users.py: moderators, bans (admins only promote)
+    if ((m = /^\/user\/((?:05|15)[0-9a-f]{64})\/(moderator|ban|unban)$/.exec(path)) && method === 'POST') {
+      if (!who) return { code: 401, json: {} };
+      const target = m[1];
+      const j = JSON.parse(fromUtf8(body)) as { rooms?: Array<string>; admin?: boolean; moderator?: boolean };
+      const rooms = (j.rooms ?? []).map(t => this.rooms.get(t));
+      if (!rooms.length || rooms.some(r => !r)) return { code: 404, json: {} };
+      for (const r of rooms as Array<FakeRoom>) {
+        const admin = r.admins.includes(who);
+        const mod = admin || r.moderators.includes(who);
+        if (m[2] === 'moderator' ? !admin : !mod) return { code: 403, json: { error: 'not allowed' } };
+      }
+      for (const r of rooms as Array<FakeRoom>) {
+        if (m[2] === 'moderator') {
+          r.admins = r.admins.filter(x => x !== target);
+          r.moderators = r.moderators.filter(x => x !== target);
+          if (j.admin) r.admins.push(target);
+          else if (j.moderator) r.moderators.push(target);
+          r.infoUpdates++;
+        } else if (m[2] === 'ban') this.banned.add(target);
+        else this.banned.delete(target);
+      }
+      return { code: 200, json: {} };
+    }
     m = /^\/room\/([\w-]+)(\/.*)?$/.exec(path);
     if (!m) return { code: 404, json: { error: 'not found' } };
     const r = this.rooms.get(m[1]);
@@ -255,6 +303,26 @@ export class FakeSogs {
       if (!this.capabilities.includes('reactions')) return { code: 404, json: {} };
       const done = this.react(r.token, Number(m[1]), who, m[2], method === 'DELETE');
       return { code: 200, json: method === 'PUT' ? { added: done, seqno: this.seqno } : { removed: done, seqno: this.seqno } };
+    }
+    if (method === 'PUT' && rest === '') {
+      if (!r.admins.includes(who)) return { code: 403, json: {} };
+      const j = JSON.parse(fromUtf8(body)) as { name?: string; description?: string; image?: number };
+      if (j.image !== undefined && this.files.get(j.image)?.room !== r.token) return { code: 406, json: {} };
+      this.touchRoom(r.token, { ...(j.name !== undefined ? { name: j.name } : {}), ...(j.description !== undefined ? { description: j.description } : {}), ...(j.image !== undefined ? { imageId: j.image } : {}) });
+      return { code: 200, json: {} };
+    }
+    if (method === 'DELETE' && (m = /^\/reactions\/(\d+)\/(.+)$/.exec(rest))) {
+      if (!isMod) return { code: 403, json: {} };
+      const msg = list.find(x => x.id === Number(m![1]));
+      if (!msg) return { code: 404, json: {} };
+      msg.reactions.delete(m[2]);
+      msg.seqno = ++this.seqno;
+      return { code: 200, json: { removed: 1, seqno: this.seqno } };
+    }
+    if (method === 'DELETE' && (m = /^\/all\/((?:05|15)[0-9a-f]{64})$/.exec(rest))) {
+      if (!isMod) return { code: 403, json: {} };
+      for (const x of list) if (x.session_id === m[1] && !x.deleted) this.deleteMessage(r.token, x.id);
+      return { code: 200, json: {} };
     }
     if (method === 'DELETE' && (m = /^\/message\/(\d+)$/.exec(rest))) {
       const msg = list.find(x => x.id === Number(m![1]) && !x.deleted);

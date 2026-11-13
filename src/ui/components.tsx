@@ -1,11 +1,11 @@
-import { render, type ComponentChildren } from 'preact';
+import { Fragment, render, type ComponentChildren } from 'preact';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import qrcode from 'qrcode-generator';
 import type { SessionClient } from '../client/client';
 import { useAvatarUrl } from './hooks';
 import { avatarColor, getInitials } from './util';
 import { shortenId } from '../client/client';
-import { StickyNote, X } from './icons';
+import { ChevronDown, ChevronRight, StickyNote, X } from './icons';
 
 export function Avatar(props: { client: SessionClient; id: string; size?: number; name?: string; badge?: ComponentChildren }) {
   const { client, id } = props;
@@ -236,7 +236,10 @@ export type MenuItem = {
   label: string;
   icon?: (props: { size?: number }) => ComponentChildren;
   danger?: boolean;
+  disabled?: boolean;
   onSelect: () => void;
+  /** a submenu (session-desktop SubMenuItem): opened in place */
+  children?: Array<MenuItem>;
 };
 
 export type Anchor = { left: number; top: number; right: number; bottom: number };
@@ -337,26 +340,42 @@ export function Popover(props: {
 }
 
 export function ContextMenu(props: { x?: number; y?: number; anchor?: Anchor; items: Array<MenuItem>; onClose: () => void; header?: ComponentChildren }) {
+  const [open, setOpen] = useState<string | null>(null);
+  const item = (i: MenuItem, sub = false) => {
+    const Icon = i.icon;
+    return (
+      <button
+        key={i.key}
+        role="menuitem"
+        class={`${i.danger ? 'danger' : ''} ${sub ? 'submenu-item' : ''} ${i.children ? 'has-submenu' : ''}`}
+        data-testid={`menu-${i.key}`}
+        disabled={i.disabled}
+        aria-haspopup={i.children ? 'menu' : undefined}
+        aria-expanded={i.children ? open === i.key : undefined}
+        onClick={() => {
+          if (i.children) return setOpen(open === i.key ? null : i.key);
+          props.onClose();
+          i.onSelect();
+        }}
+      >
+        {Icon && <Icon size={16} />} {i.label}
+        {i.children && <span class="submenu-chevron">{open === i.key ? <ChevronDown size={14} /> : <ChevronRight size={14} />}</span>}
+      </button>
+    );
+  };
   return (
     <Popover x={props.x} y={props.y} anchor={props.anchor} onClose={props.onClose} class="context-menu" role="menu" testId="context-menu">
       {props.header}
-      {props.items.map(i => {
-        const Icon = i.icon;
-        return (
-          <button
-            key={i.key}
-            role="menuitem"
-            class={i.danger ? 'danger' : ''}
-            data-testid={`menu-${i.key}`}
-            onClick={() => {
-              props.onClose();
-              i.onSelect();
-            }}
-          >
-            {Icon && <Icon size={16} />} {i.label}
-          </button>
-        );
-      })}
+      {props.items.map(i => (
+        <Fragment key={i.key}>
+          {item(i)}
+          {i.children && open === i.key && (
+            <div class="submenu" role="menu" aria-label={i.label}>
+              {i.children.map(c => item(c, true))}
+            </div>
+          )}
+        </Fragment>
+      ))}
     </Popover>
   );
 }

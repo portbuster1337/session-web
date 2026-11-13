@@ -1377,6 +1377,42 @@ select.input {
   border-color: var(--accent);
 }
 
+.context-menu .has-submenu {
+  justify-content: flex-start;
+}
+
+.context-menu .submenu-chevron {
+  display: inline-flex;
+  margin-left: auto;
+}
+
+.context-menu .submenu-item {
+  padding-left: 32px;
+}
+
+.context-menu button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.badge.muted {
+  background: var(--text-3);
+}
+
+.author-name {
+  font: inherit;
+  color: inherit;
+  padding: 0;
+}
+
+.admin-settings {
+  margin-top: 14px;
+}
+
+.member-profile .profile-head {
+  gap: 8px;
+}
+
 .mention {
   font-weight: 700;
   unicode-bidi: plaintext;

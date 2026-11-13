@@ -40,7 +40,17 @@ export type Conversation = {
   autoDownload?: boolean;
   /** marked unread by the user, or a pending group invite */
   markedUnread?: boolean;
+  /** session-desktop triggerNotificationsFor (kept on this device): 'all' when not set */
+  notify?: NotifySetting;
+  /**
+   * a conversation with someone met in a community, by their blinded ID (15…): the server whose
+   * inbox carries it, and the community it was started from (session-desktop originConversationID)
+   */
+  blindedServer?: { base: string; pubkey: string; origin?: string };
 };
+
+/** session-desktop ConversationNotificationSetting */
+export type NotifySetting = 'all' | 'mentions_only' | 'disabled';
 
 export type AttachmentState = 'pending' | 'uploading' | 'downloading' | 'ready' | 'failed' | 'expired';
 
@@ -148,6 +158,8 @@ export type Settings = {
   listWithOtherAccounts: boolean;
   /** the width of the conversation list, in pixels */
   sidebarWidth: number;
+  /** "Community Message Requests" (session-desktop hasBlindedMsgRequestsEnabled; synced in UserProfile) */
+  communityMessageRequests: boolean;
 };
 
 /** session-desktop DEFAULT_RECENT_REACTS */
@@ -172,6 +184,7 @@ export const DEFAULT_SETTINGS: Settings = {
   emojiSkinTone: 0,
   listWithOtherAccounts: true,
   sidebarWidth: 360,
+  communityMessageRequests: false,
 };
 
 export type AccountRecord = {

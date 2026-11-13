@@ -31,6 +31,8 @@ import {
   userGroupsMarkInvited,
   userGroupsMarkKicked,
   userGroupsSet,
+  profileGetBlindedMsgReqs,
+  profileSetBlindedMsgReqs,
   userGroupsSetCommunity,
   userGroupsEraseCommunity,
   userGroupsCommunities,
@@ -144,6 +146,10 @@ function runWeb(us: Identity, ops: Array<Op>, lib: Array<Out>): WebRun {
           break;
         case 'nts_expiry':
           profileSetNtsExpiry(cfg, op.seconds as number);
+          break;
+        case 'blinded_msgreqs':
+          profileSetBlindedMsgReqs(cfg, op.value as boolean | null, t0);
+          r.value = profileGetBlindedMsgReqs(cfg);
           break;
         case 'contact_set':
           contactsSet(
@@ -433,6 +439,33 @@ test('ConvoInfoVolatile: read positions and "Mark unread" for chats and groups',
   const vol = new Map(volatileGetAll1o1(web.devs.get('b:4')!).map(v => [v.id, v]));
   assert.equal(vol.get(x)?.lastReadMs, t - 100);
   assert.ok(!vol.has(y));
+});
+
+test('UserProfile: "Community Message Requests" (blinded_msgreqs): unset, on, off, synced', { skip: !have }, () => {
+  const seed = randomBytes(32);
+  const us = identityFromSeed(seed);
+  const ops: Array<Op> = [
+    { op: 'blinded_msgreqs', ns: 2, value: true },
+    { op: 'push', ns: 2, label: 'p1' },
+    { op: 'confirm', ns: 2, label: 'p1' },
+    { op: 'merge', dev: 'b', ns: 2, from: ['p1'] },
+    { op: 'state', dev: 'b', ns: 2 },
+    { op: 'blinded_msgreqs', dev: 'b', ns: 2, value: false },
+    { op: 'blinded_msgreqs', dev: 'b', ns: 2, value: false },
+    { op: 'push', dev: 'b', ns: 2, label: 'p2' },
+    { op: 'confirm', dev: 'b', ns: 2, label: 'p2' },
+    { op: 'merge', ns: 2, from: ['p2'] },
+    { op: 'state', ns: 2 },
+    { op: 'blinded_msgreqs', ns: 2, value: null },
+    { op: 'push', ns: 2, label: 'p3' },
+    { op: 'state', ns: 2 },
+  ];
+  const { web, lib } = compare(us, toHex(seed), ops);
+  ops.forEach((op, i) => {
+    if (op.op === 'blinded_msgreqs') assert.equal(web.outs[i].value, lib[i].value, `op ${i}`);
+  });
+  assert.equal(profileGetBlindedMsgReqs(web.devs.get('a:2')!), null);
+  assert.equal(profileGetBlindedMsgReqs(web.devs.get('b:2')!), false);
 });
 
 test('ConvoInfoVolatile: read positions and "Mark unread" for communities (servers removed with their last room)', { skip: !have }, () => {

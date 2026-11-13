@@ -10,7 +10,7 @@ import { previewText } from './systemText';
 import { t, tStripped } from './strings';
 import { isCommunityId } from '../core/sogs';
 import { formatTime, isGroup } from './util';
-import { ArrowLeft, EyeOff, Globe, MessageSquarePlus, MessageSquareWarning, Pin, Plus, Timer, Users } from './icons';
+import { ArrowLeft, Bell, BellOff, EyeOff, Globe, MessageSquarePlus, MessageSquareWarning, Pin, Plus, Timer, Users } from './icons';
 import { applyTheme, onSystemThemeChange, themeForSystem } from './theme';
 import { relaysFor } from './relays';
 import { lockEverything, session } from './session';
@@ -423,8 +423,19 @@ function ConvoRow(props: { client: SessionClient; convo: Conversation; active: b
               <Timer size={14} />
             </span>
           )}
+          {/* session-desktop NotificationSettingIcon */}
+          {convo.notify === 'disabled' && (
+            <span class="inline-icon muted" title={tStripped('notificationsMuted')} data-testid="conversation-item-muted">
+              <BellOff size={14} />
+            </span>
+          )}
+          {convo.notify === 'mentions_only' && (
+            <span class="inline-icon muted" title={tStripped('notificationsMentionsOnly')} data-testid="conversation-item-mentions-only">
+              <Bell size={14} />
+            </span>
+          )}
           {convo.unread > 0 ? (
-            <span class="badge">{convo.unread > 99 ? '99+' : convo.unread}</span>
+            <span class={`badge ${convo.notify === 'disabled' ? 'muted' : ''}`}>{convo.unread > 99 ? '99+' : convo.unread}</span>
           ) : convo.markedUnread ? (
             <span class="badge dot" title="Unread" />
           ) : null}

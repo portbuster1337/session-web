@@ -635,6 +635,25 @@ test(
       const menu = alice.getByTestId('context-menu');
       for (const item of ['Pin', 'Copy Community URL', 'Invite Contacts', 'Leave Community', 'Clear All Messages']) await menu.getByRole('menuitem', { name: item, exact: true }).waitFor();
       await alice.keyboard.press('Escape');
+      // notifications: muted from the list's menu (desktop's submenu); a member's profile, by their blinded ID
+      await convoRow(alice, updates).click({ button: 'right' });
+      await alice.getByTestId('menu-notifications').click();
+      await alice.getByTestId('menu-notify-disabled').click();
+      await convoRow(alice, updates).getByTestId('conversation-item-muted').waitFor();
+      await alice.getByTestId('member-avatar').first().click();
+      const profile = alice.locator('.member-profile');
+      assert.match((await profile.getByTestId('member-profile-id').innerText()).trim(), /^15[0-9a-f]{64}$/);
+      await profile.getByText('Blinded ID', { exact: true }).waitFor();
+      await profile.getByTestId('new-session-conversation').waitFor();
+      await alice.keyboard.press('Escape');
+      // "Community Message Requests" (synced with the account)
+      await alice.getByRole('button', { name: 'Settings' }).first().click();
+      await alice.locator('.settings-nav button', { hasText: 'Privacy' }).click();
+      const toggle = alice.locator('.toggle-row', { hasText: 'Community Message Requests' }).locator('input');
+      assert.equal(await toggle.isChecked(), false);
+      await toggle.check({ force: true });
+      assert.equal(await toggle.isChecked(), true);
+      await alice.keyboard.press('Escape');
       // joined already
       await alice.getByRole('button', { name: 'New', exact: true }).click();
       await alice.getByTestId('join-community-menu-item').click();
@@ -728,6 +747,8 @@ test(
       await restored.locator('[data-testid=message]').first().waitFor({ timeout: NET });
       await restored.getByRole('button', { name: 'Settings' }).first().click();
       assert.equal(await restored.getByTestId('display-name').inputValue(), 'Alice Web');
+      await restored.locator('.settings-nav button', { hasText: 'Privacy' }).click();
+      assert.equal(await restored.locator('.toggle-row', { hasText: 'Community Message Requests' }).locator('input').isChecked(), true, 'synced in the user profile');
       await restored.locator('.settings-nav button', { hasText: 'Security' }).click();
       await restored.getByTestId('blocked-contacts').getByText('Carol Web').waitFor({ timeout: NET });
       await restored.keyboard.press('Escape');

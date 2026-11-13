@@ -9,8 +9,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { sodiumReady, sodium } from '../../src/core/sodium';
 import { fromHex, toBase64, toHex, utf8, fromUtf8, randomBytes } from '../../src/core/bytes';
-import { blind15Id, blind15IdsOf, blind15Sign } from '../../src/core/blinding';
-import { canonicalRoom, decodeCommunityMessage, encodeCommunityMessage, parseCommunityUrl } from '../../src/core/sogs';
+import { blind15Id, blind15IdsOf, blind15Sign, decryptFromBlindedRecipient, encryptForBlindedRecipient } from '../../src/core/blinding';
+import { canonicalRoom, decodeCommunityInbox, decodeCommunityMessage, encodeCommunityInbox, encodeCommunityMessage, parseCommunityUrl } from '../../src/core/sogs';
+import { padMessage } from '../../src/core/protocol';
 import { identityFromSeed } from '../../src/core/keys';
 import { AttachmentDomain, attachmentDecrypt, attachmentEncrypt } from '../../src/core/attachments';
 import { decode1o1, encodeFor1o1 } from '../../src/core/protocol';
@@ -303,5 +304,61 @@ test('communities: URLs read like libsession (parse_partial_url, canonical base 
     }
     assert.ok(ours, url);
     assert.deepEqual({ base: ours!.base, room: ours!.room, pubkey: ours!.pubkey }, { base: lib.base, room: lib.room, pubkey: lib.pubkey }, url);
+  }
+});
+
+test('communities: messages to blinded IDs (inbox and outbox), both ways, and the sender found from them', { skip: !have }, () => {
+  for (let i = 0; i < 12; i++) {
+    const server = randomBytes(32);
+    const aliceSeed = randomBytes(32);
+    const bobSeed = randomBytes(32);
+    const alice = identityFromSeed(aliceSeed);
+    const bob = identityFromSeed(bobSeed);
+    const a15 = blind15Id(alice.edSk, server);
+    const b15 = blind15Id(bob.edSk, server);
+    const msg = randomBytes(1 + ((i * 97) % 600));
+    // ours -> libsession: bob reads it in his inbox, alice in her outbox
+    const ours = encryptForBlindedRecipient(alice.edSk, server, fromHex(b15), msg);
+    const atBob = oracle('blinded_decrypt', toHex(bobSeed), toHex(server), a15, b15, toHex(ours));
+    assert.equal(atBob.plain, toHex(msg));
+    assert.equal(atBob.sender, alice.sessionId, 'the sender is revealed');
+    const atAlice = oracle('blinded_decrypt', toHex(aliceSeed), toHex(server), a15, b15, toHex(ours));
+    assert.equal(atAlice.plain, toHex(msg));
+    assert.equal(atAlice.sender, alice.sessionId);
+    // libsession -> ours
+    const theirs = fromHex(oracle('blinded_encrypt', toHex(bobSeed), toHex(server), a15, toHex(msg)).ciphertext);
+    const inbox = decryptFromBlindedRecipient(alice.edSk, server, fromHex(b15), fromHex(a15), theirs);
+    assert.equal(toHex(inbox.plaintext), toHex(msg));
+    assert.equal(inbox.senderSessionId, bob.sessionId);
+    const outbox = decryptFromBlindedRecipient(bob.edSk, server, fromHex(b15), fromHex(a15), theirs);
+    assert.equal(outbox.senderSessionId, bob.sessionId);
+    // tampered, or claimed by someone else: refused by both
+    const bad = ours.slice();
+    bad[5] ^= 1;
+    assert.throws(() => decryptFromBlindedRecipient(bob.edSk, server, fromHex(a15), fromHex(b15), bad));
+    assert.throws(() => oracle('blinded_decrypt', toHex(bobSeed), toHex(server), a15, b15, toHex(bad)));
+    const carol = identityFromSeed(randomBytes(32));
+    const c15 = blind15Id(carol.edSk, server);
+    assert.throws(() => decryptFromBlindedRecipient(bob.edSk, server, fromHex(c15), fromHex(b15), ours), /does not match|Decryption failed/);
+  }
+});
+
+test('communities: inbox payloads (encode_for_community_inbox), both ways', { skip: !have }, () => {
+  for (let i = 0; i < 8; i++) {
+    const server = randomBytes(32);
+    const aliceSeed = randomBytes(32);
+    const bobSeed = randomBytes(32);
+    const alice = identityFromSeed(aliceSeed);
+    const bob = identityFromSeed(bobSeed);
+    const a15 = blind15Id(alice.edSk, server);
+    const b15 = blind15Id(bob.edSk, server);
+    const content = SessionProtos.Content.encode({ sigTimestamp: Date.now(), dataMessage: { body: `hello ${i} ${'x'.repeat(i * 50)}` } }).finish();
+    const lib = fromHex(oracle('community_inbox_encode', toHex(aliceSeed), b15, toHex(server), toHex(content)).payload);
+    const got = decodeCommunityInbox(bob, toHex(server), a15, b15, lib);
+    assert.equal(toHex(got.contentBytes), toHex(content));
+    assert.equal(got.senderSessionId, alice.sessionId);
+    const ours = encodeCommunityInbox(alice, toHex(server), b15, content);
+    const dec = oracle('blinded_decrypt', toHex(bobSeed), toHex(server), a15, b15, toHex(ours));
+    assert.equal(dec.plain, toHex(padMessage(content)), 'padded like libsession');
   }
 });
