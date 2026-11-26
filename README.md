@@ -1,6 +1,6 @@
 # Session Web
 
-**Open it: <https://portbuster.codeberg.page/session-web/>** (about: <https://portbuster.codeberg.page/session-web/about/>)
+**Open it: <https://portbuster1337.github.io/session-web/>** (about: <https://portbuster1337.github.io/session-web/about/>, also on Codeberg: <https://portbuster.codeberg.page/session-web/>)
 
 A privacy-focused web client for the [Session](https://getsession.org) messenger. It speaks the
 Session protocol itself, entirely in the browser, and works with the official apps: 1:1 chats and
